@@ -217,8 +217,8 @@ flowchart LR
 plus JSON Lines files (`findings`, `rules`, `scopes`, `networks`, `peerings`, `resources`, `defender-plans`,
 `metrics`) with English field names and invariant numbers. The goal is to split the kit into a
 **collector** and a **report engine** that only meet in that package, so that runs can be compared over time (deltas,
-trends). The contract is described in `docs/design/2.0-data-contract.md`. Its hosting decisions are being revised:
-the report engine is meant to run in the customer's own tenant.
+trends). The contract is described in `docs/design/2.0-data-contract.md`. The report engine is meant to run in the
+customer's own tenant: the plan for a first beta on Azure App Service Builder is `docs/design/2.0-builder-beta.md`.
 
 ## 11. Constraints and conventions
 
