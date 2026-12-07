@@ -25,7 +25,7 @@ flowchart LR
     end
     kit -- read-only REST via az --> arm[Azure Resource Manager]
     kit -- sign-in --> entra[Entra ID]
-    kit -- Maester tests --> graph[Microsoft Graph]
+    kit -- Maester tests --> msgraph[Microsoft Graph]
     kit -- downloads, pinned + SHA256 --> dl[GitHub, PowerShell Gallery, winget]
     out -- .zip.rkenc + .sha256 --> rcpt([Recipient])
     rcpt --> unp[Unprotect-Rapportkit.ps1]
