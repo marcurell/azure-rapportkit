@@ -11,7 +11,8 @@ BeforeAll {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
     $wanted = 'Fail', 'Get-ErrorText', 'Get-SignInHelp', 'Test-ActionAllowed', 'Format-Wrap', 'Format-Duration',
               'Import-CsvChecked', 'Get-OutputRootWarnings', 'Assert-FileHash', 'Get-RoleInstructions', 'Test-Zip', 'Get-SourceStates',
-              'Get-GraphThrottleGiveUps', 'Get-ZipFiles', 'New-ResultZip', 'ConvertTo-InvariantText'
+              'Get-GraphThrottleGiveUps', 'Get-ZipFiles', 'New-ResultZip', 'ConvertTo-InvariantText', 'Get-VersionRange', 'Get-InclusiveMaxVersion', 'ConvertTo-PlainVersion',
+              'ConvertFrom-UrlName', 'Write-RunSummary'
     $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)
     foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 
@@ -387,6 +388,127 @@ Describe 'Governance Visualizer telemetry' {
         $set = $src.IndexOf('$gvArgs.StatsOptOut = $true')
         $set | Should -BeGreaterThan 0
         $set | Should -BeLessThan $src.IndexOf('& $gvScript @gvArgs')
+    }
+}
+
+Describe 'Paging through Azure REST (Defender recommendations)' {
+    It 'decodes a parameter name in a nextLink until it no longer changes, so that az does not send it double encoded' {
+        ConvertFrom-UrlName '%24expand' | Should -Be '$expand'
+        ConvertFrom-UrlName '%2524expand' | Should -Be '$expand'
+        ConvertFrom-UrlName 'api-version' | Should -Be 'api-version'
+        ConvertFrom-UrlName 'NextLink' | Should -Be 'NextLink'
+    }
+    It 'keeps the pages already read when a later page fails, and reports the list as incomplete' {
+        $src = Get-Content $script:ScriptPath -Raw
+        $src | Should -Match 'catch \{ if \(\$pages -eq 1\) \{ throw \}; \$recIncomplete\+\+'
+        $src | Should -Match 'if \(\$k -eq ''recommendations'' -and \$recIncomplete\)'
+    }
+}
+
+Describe 'Maester 3, telemetry and PowerShell 7.4' {
+    BeforeAll { $script:Src = Get-Content $script:ScriptPath -Raw -Encoding UTF8 }
+    It 'runs Invoke-Maester without telemetry, without a version check and with a config of its own' {
+        $call = [regex]::Match($script:Src, '(?m)^\s*\$res = Invoke-Maester .*$').Value
+        $call | Should -Match '-DisableTelemetry'
+        $call | Should -Match '-SkipVersionCheck'
+        $call | Should -Match '-Config \$mtConfig'
+        $call | Should -Not -Match '-Path '             # Maester 3 runs its built-in tests from the module
+        $set = $script:Src.IndexOf('$env:MAESTER_DISABLE_TELEMETRY = ''1''')
+        $set | Should -BeGreaterThan 0
+        $set | Should -BeLessThan $script:Src.IndexOf('$res = Invoke-Maester ')
+    }
+    It 'uses Maester 3.x only: pinned to 3.0.0, never 2.x or 4.x, when fetching and when loading' {
+        $script:Src | Should -Match "Maester\s+= '3\.0\.0'"
+        $script:Src | Should -Match "(?m)^\`$MaesterFrom = '3\.0\.0'"
+        $script:Src | Should -Match "(?m)^\`$MaesterBelow = '4\.0\.0'"
+        $script:Src | Should -Match "Install-PsModule 'Maester' -Pin \`$Pins\.Maester -MinVersion \`$MaesterFrom -MaxVersion \`$MaesterBelow"
+        # Every load goes through Import-MaesterModule, and it comes before the first Maester command (Connect-Maester).
+        $script:Src | Should -Not -Match '(?m)^\s*Import-Module Maester\b'
+        $script:Src | Should -Match 'Import-MaesterModule; Connect-Maester '
+        $script:Src | Should -Match 'Import-Module -Name Maester -MinimumVersion \$MaesterFrom -MaximumVersion \(Get-InclusiveMaxVersion \$MaesterBelow\)'
+    }
+    It 'no longer installs Pester or copies Maester''s tests' {
+        $script:Src | Should -Not -Match "Install-PsModule 'Pester'"
+        $script:Src | Should -Not -Match 'Install-MaesterTests'
+        $script:Src | Should -Not -Match "Pester\s+= '"
+    }
+    It 'needs PowerShell 7.4 and updates an older PowerShell 7 from Windows PowerShell' {
+        $script:Src | Should -Match "(?m)^\`$MinPwsh = '7\.4\.0'"
+        $script:Src | Should -Match "Install-WithWinget 'PowerShell 7' 'Microsoft\.PowerShell' 'pwsh' 'https://aka\.ms/powershell' -Upgrade"
+        $script:Src | Should -Match '\$PSVersionTable\.PSVersion\.Major -ge 7 -and \$runningVersion -lt \[version\]\$MinPwsh'
+    }
+    It 'reads PowerShell versions the same way in 5.1 and 7, also with a suffix' {
+        ConvertTo-PlainVersion '7.4.6' | Should -Be ([version]'7.4.6')
+        ConvertTo-PlainVersion '7.5.0-preview.3' | Should -Be ([version]'7.5.0')
+        ConvertTo-PlainVersion ([version]'5.1.26100.1') | Should -Be ([version]'5.1.26100')
+        ConvertTo-PlainVersion '7.3' | Should -Be ([version]'7.3.0')
+        ConvertTo-PlainVersion 'not a version' | Should -BeNullOrEmpty
+        ConvertTo-PlainVersion $null | Should -BeNullOrEmpty
+        (ConvertTo-PlainVersion '7.3.9') -lt [version]'7.4.0' | Should -BeTrue
+        (ConvertTo-PlainVersion '7.10.0') -lt [version]'7.4.0' | Should -BeFalse
+    }
+    It 'builds the version range for Save-PSResource' {
+        Get-VersionRange '2.3.0' '2.3.0' '3.0.0' | Should -Be '2.3.0'
+        Get-VersionRange '' '2.3.0' '3.0.0' | Should -Be '[2.3.0,3.0.0)'
+        Get-VersionRange '' '5.5.0' '' | Should -Be '[5.5.0,)'
+        Get-VersionRange '' '' '3.0.0' | Should -Be '(,3.0.0)'
+        Get-VersionRange '' '' '' | Should -BeNullOrEmpty
+    }
+    It 'gives the highest version below a maximum, for the commands whose maximum is inclusive' {
+        Get-InclusiveMaxVersion '3.0.0' | Should -Be '2.9999.9999'
+        Get-InclusiveMaxVersion '6.0.0' | Should -Be '5.9999.9999'
+        Get-InclusiveMaxVersion '1.5.0' | Should -Be '1.4.9999'
+        Get-InclusiveMaxVersion '1.5.2' | Should -Be '1.5.1'
+        Get-InclusiveMaxVersion '3.0' | Should -Be '2.9999.9999'
+        [version](Get-InclusiveMaxVersion '3.0.0') | Should -BeLessThan ([version]'3.0.0')
+        [version](Get-InclusiveMaxVersion '3.0.0') | Should -BeGreaterThan ([version]'2.3.0')
+    }
+}
+
+Describe 'Write-RunSummary (run-summary.json)' {
+    BeforeAll {
+        function Get-ModuleVersionText([string]$Name) { '1.0.0' }
+        $script:KitVersion = '9.9.9'; $script:TenantId = '00000000-0000-0000-0000-000000000000'; $script:Period = '2026-12'
+        $script:Pins = @{ Azqr = '4.3.0' }; $script:GvVersion = '6.7.2'
+    }
+    BeforeEach {
+        $script:RunDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $script:RunDir | Out-Null
+        $script:File = Join-Path $script:RunDir 'run-summary.json'
+        $script:RunStart = Get-Date; $script:PortalSources = $null; $script:Warnings.Clear()
+        $script:ReportOnly = $false
+        $script:Status = [ordered]@{ azqr = @{ State = 'OK'; Note = '' }; 'Defender and cost' = @{ State = 'OK'; Note = '' } }
+        $script:StepLog = [ordered]@{ '7' = @{ Title = 'azqr'; Seconds = 13.8 } }
+    }
+    It 'writes the whole summary after a full run' {
+        Write-RunSummary 0
+        $j = Get-Content $script:File -Raw | ConvertFrom-Json
+        $j.results.name | Should -Contain 'azqr'
+        $j.sources.recommendations.state | Should -Be 'OK'
+        $j.PSObject.Properties['reportRebuilds'] | Should -BeNullOrEmpty
+    }
+    It 'keeps the earlier run''s summary with -ReportOnly and adds each rebuild to it' {
+        Write-RunSummary 0
+        $script:ReportOnly = $true; $script:Status = [ordered]@{}; $script:StepLog = [ordered]@{ '10' = @{ Title = 'Report'; Seconds = 4 } }
+        Write-RunSummary 0
+        Write-RunSummary 1
+        $j = Get-Content $script:File -Raw | ConvertFrom-Json
+        $j.results.name | Should -Contain 'azqr'
+        $j.sources.azqr.state | Should -Be 'OK'
+        @($j.steps).Count | Should -Be 1
+        @($j.reportRebuilds).Count | Should -Be 2
+        $j.reportRebuilds[0].kitVersion | Should -Be '9.9.9'
+        $j.reportRebuilds[1].exitCode | Should -Be 1
+    }
+    It 'writes a whole summary with -ReportOnly when the earlier run has none' {
+        $script:ReportOnly = $true
+        Write-RunSummary 0
+        (Get-Content $script:File -Raw | ConvertFrom-Json).results.name | Should -Contain 'azqr'
+    }
+    It 'leaves an unreadable summary as it is with -ReportOnly' {
+        Set-Content $script:File 'not json' -NoNewline
+        $script:ReportOnly = $true
+        Write-RunSummary 0
+        Get-Content $script:File -Raw | Should -Be 'not json'
     }
 }
 

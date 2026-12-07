@@ -23,10 +23,10 @@ Scriptet **skriver inget i Azure-resurser eller i Entra-konfigurationen**. Det g
 $dest = Join-Path $env:USERPROFILE 'rapportkit-kit'
 $zip  = Join-Path $env:TEMP 'azure-rapportkit.zip'
 New-Item -ItemType Directory -Force $dest | Out-Null
-Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.5.3.zip' -OutFile $zip
+Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.6.0.zip' -OutFile $zip
 Expand-Archive $zip $dest -Force
 Get-ChildItem $dest -Recurse | Unblock-File
-$script = Join-Path $dest 'azure-rapportkit-1.5.3\Run-Rapportkit.ps1'
+$script = Join-Path $dest 'azure-rapportkit-1.6.0\Run-Rapportkit.ps1'
 $arg = '-NoExit -ExecutionPolicy Bypass -File "' + $script + '"'
 Start-Process powershell -ArgumentList $arg
 ```
@@ -47,7 +47,7 @@ Vill du hellre använda git: `git clone https://github.com/marcurell/azure-rappo
 
 ## Kör scriptet
 
-Öppna ett vanligt PowerShell-fönster (inte ISE) i mappen med scriptet. Windows PowerShell 5.1 räcker: scriptet installerar PowerShell 7 och startar om sig självt där. Kör:
+Öppna ett vanligt PowerShell-fönster (inte ISE) i mappen med scriptet. Windows PowerShell 5.1 räcker: scriptet installerar PowerShell 7 (eller uppdaterar den, om den är äldre än 7.4) och startar om sig självt där. Kör:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -80,9 +80,9 @@ Allt hamnar i `<resultatmapp>\<år-månad>\`:
 | `struktur\` | Managementgrupper, virtuella nät, peerings och nätverksnoder som CSV |
 | `rapportkit.log` | Rensad logg med tidsstämpel och nivå |
 | `rapportkit-console.log` | Hela konsolutskriften inklusive verktygens text (felsökning; tas inte med i zippen) |
-| `run-summary.json` | Maskinläsbar sammanfattning: versioner, tid per steg, status, varningar, slutkod |
+| `run-summary.json` | Maskinläsbar sammanfattning: versioner, tid per steg, status, varningar, slutkod. `-ReportOnly` behåller den ursprungliga körningens sammanfattning och lägger till ombyggnaden under `reportRebuilds` |
 
-Utanför mappen: `rapportkit_<tenant>_<år-månad>.zip.rkenc` med en `.sha256`-fil, så att mottagaren kan kontrollera att filen kommit fram oförändrad (stäng av med `-NoZip`). Zippen innehåller den senaste körningen av varje verktyg, inte Maesters testsvit; tidigare körningar i samma mapp finns kvar på disken. Kryptering är **valfri**: scriptet frågar i början om paketet ska krypteras, och svarar du ja är filen **lösenordskrypterad** (AES-256) med ett lösenord du anger (minst 12 tecken, bekräftas två gånger). Svarar du nej (eller använder `-NoEncrypt`) blir det en vanlig `.zip`. Den som kör skickar filen och lösenordet på **olika vägar** (till exempel filen via e-post och lösenordet via SMS). Mottagaren packar upp med `Unprotect-Rapportkit.ps1` (se nedan). Mappen med okrypterade resultat ligger kvar på datorn som körde scriptet och bör tas bort när den inte behövs längre. `-NoEncrypt` ger en vanlig zip (bara om resultatet inte lämnar datorn).
+Utanför mappen: `rapportkit_<tenant>_<år-månad>.zip.rkenc` med en `.sha256`-fil, så att mottagaren kan kontrollera att filen kommit fram oförändrad (stäng av med `-NoZip`). Zippen innehåller den senaste körningen av varje verktyg; tidigare körningar i samma mapp finns kvar på disken. Kryptering är **valfri**: scriptet frågar i början om paketet ska krypteras, och svarar du ja är filen **lösenordskrypterad** (AES-256) med ett lösenord du anger (minst 12 tecken, bekräftas två gånger). Svarar du nej (eller använder `-NoEncrypt`) blir det en vanlig `.zip`. Den som kör skickar filen och lösenordet på **olika vägar** (till exempel filen via e-post och lösenordet via SMS). Mottagaren packar upp med `Unprotect-Rapportkit.ps1` (se nedan). Mappen med okrypterade resultat ligger kvar på datorn som körde scriptet och bör tas bort när den inte behövs längre. `-NoEncrypt` ger en vanlig zip (bara om resultatet inte lämnar datorn).
 
 ### Packa upp ett krypterat paket
 
@@ -90,7 +90,7 @@ Utanför mappen: `rapportkit_<tenant>_<år-månad>.zip.rkenc` med en `.sha256`-f
 .\Unprotect-Rapportkit.ps1 -Path C:\Temp\rapportkit_00000000_2026-10.zip.rkenc
 ```
 
-Scriptet kontrollerar `.sha256`-filen om den ligger bredvid, frågar efter lösenordet och packar upp i en mapp bredvid filen. Fel lösenord eller en ändrad fil ger ett tydligt fel. Formatet är ett eget, men bygger bara på standardfunktioner i .NET: PBKDF2-HMAC-SHA256 (600 000 varv) för nycklarna, AES-256-CBC och HMAC-SHA256 (encrypt-then-MAC). Det är inte granskat av tredje part: välj ett långt lösenord.
+Scriptet kontrollerar `.sha256`-filen om den ligger bredvid, frågar efter lösenordet och packar upp i en mapp bredvid filen. Fel lösenord eller en ändrad fil ger ett tydligt fel. Har paketet sökvägar längre än 260 tecken (Governance Visualizer döper sina filer efter policyerna) packar Windows PowerShell 5.1 upp med `tar.exe`, som följer med Windows. Går uppackningen ändå inte sparas den dekrypterade zippen bredvid målmappen. Formatet är ett eget, men bygger bara på standardfunktioner i .NET: PBKDF2-HMAC-SHA256 (600 000 varv) för nycklarna, AES-256-CBC och HMAC-SHA256 (encrypt-then-MAC). Det är inte granskat av tredje part: välj ett långt lösenord.
 
 **Utloggning:** scriptet loggar ut de sessioner (Azure CLI, Azure PowerShell, Microsoft Graph) som det själv skapade när det är klart. En inloggning som fanns innan rörs inte. Stäng av med `-KeepLogin`.
 
@@ -106,7 +106,7 @@ Utseendet är **filerna i mappen `branding\`** (`theme.json`, logga, bakgrund, `
 
 Se [branding/README.md](branding/README.md) för filerna och fälten i `theme.json`. Saknas eller är något ogiltigt används inbyggda standardvärden och scriptet varnar. Ett exempel på en annan profil finns i `branding-exempel\neutral`.
 
-**Verktygens egna rapporter** (Governance Visualizer, Maester, azqr:s Excel) går inte att göra om till samma stil, så de länkas som fördjupning och öppnas i nytt fönster. Observera att Governance Visualizers egen rapport hämtar sin stil, sina skript och sina ikoner från internet (bland annat `www.azadvertizer.net` och `cdnjs.cloudflare.com`), och därför inte visas rätt offline. Sidorna i det här kitet gör inga externa anrop. Governance Visualizer körs med `-StatsOptOut`, så den skickar ingen användningsstatistik till Microsoft.
+**Verktygens egna rapporter** (Governance Visualizer, Maester, azqr:s Excel) går inte att göra om till samma stil, så de länkas som fördjupning och öppnas i nytt fönster. Observera att Governance Visualizers egen rapport hämtar sin stil, sina skript och sina ikoner från internet (bland annat `www.azadvertizer.net` och `cdnjs.cloudflare.com`), och därför inte visas rätt offline. Sidorna i det här kitet gör inga externa anrop. Governance Visualizer körs med `-StatsOptOut`, så den skickar ingen användningsstatistik till Microsoft, och Maester med `-DisableTelemetry`, så inte heller den skickar någon användningsstatistik (utan flaggan skickar Maester tenant-ID till sina statistiktjänster vid varje körning; kitversioner före 1.6.0 stängde inte av det).
 
 ## Anonymiserad rapport
 
@@ -152,11 +152,11 @@ Har kontot bara åtkomst till en subscription faller Governance Visualizer på b
 1. **Förberedelser**: tenant-ID, resultatmappar, loggfil.
 2. **Förkontroll**: kontrollerar verktyg, nätverk (GitHub, PowerShell Gallery, inloggning, Azure, Graph), diskutrymme och om frågor kan besvaras, innan något hämtas. Saknas något visas det tydligt och du väljer om du vill fortsätta ändå.
 3. **Azure CLI, inloggning och rollkontroll**: installerar Azure CLI om det saknas, loggar in och kontrollerar kontots roller (Azure och Entra). Saknas roller får du instruktionen och väljer att avsluta eller fortsätta.
-4. **Beroenden**: hämtar det som saknas, i **fasta, testade versioner**. PowerShell 7 och azqr via winget (azqr annars direkt från GitHub), Azure CLI via winget eller, om winget saknas, som signerad installationsfil (MSI) direkt från Microsoft (kräver administratörsgodkännande), Governance Visualizer som zip från GitHub och moduler från PowerShell Gallery till `<resultatmapp>\_modules`. Zip-filerna kontrolleras mot SHA256-kontrollsummor, och en ändrad fil stoppar körningen (se `-AllowUnverified`). En modul som redan finns på datorn i en godkänd version används som den är, även om den är nyare än den testade (Az.Accounts 5.5.3 eller senare, AzAPICall 1.2.4 eller senare, Pester 5.5 till 5.x, Maester 2.3.0 eller senare); `run-summary.json` i resultatmappen visar vilka versioner som kördes.
+4. **Beroenden**: hämtar det som saknas, i **fasta, testade versioner**. PowerShell 7.4 eller senare och azqr via winget (azqr annars direkt från GitHub), Azure CLI via winget eller, om winget saknas, som signerad installationsfil (MSI) direkt från Microsoft (kräver administratörsgodkännande), Governance Visualizer som zip från GitHub och moduler från PowerShell Gallery till `<resultatmapp>\_modules`. Zip-filerna kontrolleras mot SHA256-kontrollsummor, och en ändrad fil stoppar körningen (se `-AllowUnverified`). En modul som redan finns på datorn i en godkänd version används som den är, även om den är nyare än den testade (Az.Accounts 5.5.3 eller senare, AzAPICall 1.2.4 eller senare, Maester 3.x; Maester 2.x, som är en annan testmotor, och en framtida 4.x används inte); `run-summary.json` i resultatmappen visar vilka versioner som kördes.
 5. **Inloggning**: Az PowerShell och valfritt Microsoft Graph. Därefter kontrolleras om kontot kan läsa management group som Governance Visualizer startar på.
 6. **Governance Visualizer**
 7. **azqr**
-8. **Maester**
+8. **Maester** 3: testerna följer med modulen (ingen testmapp hämtas och Pester behövs inte). Körningen har en egen konfiguration, så en `maester-config.json` på datorn ändrar den inte.
 9. **Defender, kostnad och struktur**: hämtar även managementgruppsträdet och nätverket (virtuella nät, peerings, brandväggar och gateways) via Azure Resource Graph, read-only, till rapportsidan Struktur. Defender och kostnad: hämtar automatiskt Defender-planer, Secure Score (även per kontroll), Defender-rekommendationer och kostnad per månad för de senaste 12 månaderna, via Azure Resource Manager (read-only). Sparas som CSV i `portal\`. Det som tidigare var manuella exporter från portalen.
 10. **HTML-rapport**
 

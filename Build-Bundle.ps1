@@ -38,7 +38,6 @@ $GvSha = Get-Pin "GovVizSha256\s*=\s*'([0-9A-F]{64})'"
 $modules = @(
     @{ N = 'Az.Accounts'; V = (Get-Pin "AzAccounts\s*=\s*'([0-9.]+)'") },
     @{ N = 'AzAPICall'; V = (Get-Pin "AzApiCall\s*=\s*'([0-9.]+)'") },
-    @{ N = 'Pester'; V = (Get-Pin "Pester\s*=\s*'([0-9.]+)'") },
     @{ N = 'Maester'; V = (Get-Pin "Maester\s*=\s*'([0-9.]+)'") }
 )
 

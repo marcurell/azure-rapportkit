@@ -605,13 +605,51 @@ function Get-EntraPageHtml($d) {
     if (-not $d.MaesterPresent) { return (New-NoDataHtml (T 'entra.none.what') (T 'entra.none.why')) }
     $m = $d.Maester
     $sb = [System.Text.StringBuilder]::new()
-    # Tests that ended with an error have no result (typically because Microsoft Graph limited the requests). They are neither
-    # passed nor failed, so they get a tile and a note of their own instead of being left out.
-    $errors = if (@($m.PSObject.Properties.Name) -contains 'ErrorCount') { [int]$m.ErrorCount } else { 0 }
-    [void]$sb.Append('<div class="tiles">' + (Tile (T 'tile.passed') $m.PassedCount 'ok') + (Tile (T 'tile.failed') $m.FailedCount 'high') + (Tile (T 'tile.skipped') $m.SkippedCount) + $(if ($errors -gt 0) { Tile (T 'tile.errors') $errors 'medium' } else { '' }) + '</div>')
+    # Tests that ended with an error have no result (a service the kit does not sign in to, a feature the tenant lacks, or Microsoft
+    # Graph limiting the requests). They are neither passed nor failed, so they get a tile and a note of their own instead of being left out.
+    # Maester 3 also has Investigate (the test cannot decide by itself; a person needs to look) and reports a test that throws as
+    # Error, not Failed. Both get a tile of their own only when there are any, so a 2.x result looks as before.
+    $mp = @($m.PSObject.Properties.Name)
+    $errors = if ($mp -contains 'ErrorCount') { [int]$m.ErrorCount } else { 0 }
+    $investigate = if ($mp -contains 'InvestigateCount') { [int]$m.InvestigateCount } else { 0 }
+    [void]$sb.Append('<div class="tiles">' + (Tile (T 'tile.passed') $m.PassedCount 'ok') + (Tile (T 'tile.failed') $m.FailedCount 'high') + $(if ($investigate -gt 0) { Tile (T 'tile.investigate') $investigate 'medium' } else { '' }) + (Tile (T 'tile.skipped') $m.SkippedCount) + $(if ($errors -gt 0) { Tile (T 'tile.errors') $errors 'medium' } else { '' }) + '</div>')
     if ($errors -gt 0) { [void]$sb.Append((New-Callout (Esc (T 'entra.errorsNote' $errors)) -Warn)) }
-    $failed = @($m.Tests | Where-Object Result -eq 'Failed' | Select-Object -First 40 | ForEach-Object { [pscustomobject]@{ Result = 'Failed'; Test = $_.Name } })
-    [void]$sb.Append('<h2>' + (Esc (T 'entra.failedTests')) + '</h2>' + (ConvertTo-HtmlTable $failed @(@{Name='Result';Label=(T 'col.result')}, @{Name='Test';Label=(T 'col.test')}) 40))
+    # Failed tests, the most severe first (Maester 3 gives every test a severity; 2.x results without one keep their order).
+    $sevOrder = @{ Critical = 0; High = 1; Medium = 2; Low = 3; Info = 4 }
+    $failedRows = @($m.Tests | Where-Object Result -eq 'Failed')
+    $hasSev = [bool]($failedRows | Where-Object { $_.PSObject.Properties.Name -contains 'Severity' -and $_.Severity })
+    # Sorted by severity, then by the original order (Sort-Object -Stable does not exist in Windows PowerShell 5.1).
+    $i = 0
+    $failed = @($failedRows | ForEach-Object {
+            $s = if ($_.PSObject.Properties.Name -contains 'Severity') { [string]$_.Severity } else { '' }
+            [pscustomobject]@{ Result = 'Failed'; Severity = $s; Test = $_.Name; Rank = $(if ($sevOrder.ContainsKey($s)) { $sevOrder[$s] } else { 5 }); Pos = $i++ }
+        } | Sort-Object Rank, Pos)
+    # All failed tests are passed to the table: it shows the first 100 and says how many more there are.
+    $failedCols = @(@{Name='Result';Label=(T 'col.result')}) + $(if ($hasSev) { @(@{Name='Severity';Label=(T 'col.severity')}) } else { @() }) + @(@{Name='Test';Label=(T 'col.test')})
+    [void]$sb.Append('<h2>' + (Esc (T 'entra.failedTests')) + '</h2>' + (ConvertTo-HtmlTable $failed $failedCols 100))
+    if ($investigate -gt 0) {
+        $inv = @($m.Tests | Where-Object Result -eq 'Investigate' | ForEach-Object { [pscustomobject]@{ Test = $_.Name } })
+        [void]$sb.Append('<h2>' + (Esc (T 'entra.investigateTests' $investigate)) + '</h2>' + (New-Callout (Esc (T 'entra.investigateNote'))) + (ConvertTo-HtmlTable $inv @(@{Name='Test';Label=(T 'col.test')}) 50))
+    }
+    # Tests that ended with an error, grouped by Maester's message (Maester 3: ReasonDetail), with the likely cause in plain words.
+    # A real run gives few distinct messages for many tests (for example every Fabric test fails the same sign-in).
+    $errRows = @($m.Tests | Where-Object Result -eq 'Error')
+    if ($errRows.Count) {
+        $er = @($errRows | Group-Object {
+                $msg = if ($_.PSObject.Properties.Name -contains 'ReasonDetail' -and $_.ReasonDetail) { [string]$_.ReasonDetail } else { '' }
+                $line = @($msg -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1) -join ''
+                $line = $line.Trim()
+                if ($line.Length -gt 200) { $line = $line.Substring(0, 200) + '...' }
+                $line
+            } | Sort-Object Count -Descending | ForEach-Object {
+                $n = $_.Name
+                $cause = if ($n -match 'SharedTokenCacheCredential|Get-AzAccessToken|AADSTS|authentication failed|not connected|No access token') { T 'entra.errorCause.signIn' }
+                    elseif ($n -match '429|TooManyRequests|Too Many Requests|throttl') { T 'entra.errorCause.throttled' }
+                    elseif ($n -match 'BadRequest|Bad Request|Forbidden|\b40[03]\b|NotFound|Not Found') { T 'entra.errorCause.refused' }
+                    else { T 'entra.errorCause.other' }
+                [pscustomobject]@{ Orsak = $cause; Meddelande = $n; Antal = $_.Count; Exempel = ($_.Group | Select-Object -First 2 -ExpandProperty Name) -join '; ' } })
+        [void]$sb.Append('<h2>' + (Esc (T 'entra.errorTests' $errRows.Count)) + '</h2>' + (ConvertTo-HtmlTable $er @(@{Name='Orsak';Label=(T 'col.reason')}, @{Name='Meddelande';Label=(T 'col.message')}, @{Name='Antal';Label=(T 'col.count');Num=$true}, @{Name='Exempel';Label=(T 'col.exampleTest')}) 25))
+    }
 
     # Tests that were skipped: give the reason (usually licensing), so the reader knows what was NOT checked.
     $skipped = @($m.Tests | Where-Object Result -eq 'Skipped')
@@ -625,19 +663,41 @@ function Get-EntraPageHtml($d) {
             NotLicensedExoDlp = 'Exchange DLP'; NotLicensedAdvAudit = 'Advanced Auditing'
             NotLicensedDefenderXDR = 'Defender XDR'; NotLicensedCustomerLockbox = 'Customer Lockbox'
         }
+        $services = @{ Graph = 'Microsoft Graph'; Exchange = 'Exchange Online'; Teams = 'Microsoft Teams'; SharePoint = 'SharePoint Online'
+            Azure = 'Azure'; AzureDevOps = 'Azure DevOps'; GitHub = 'GitHub'; SecurityCompliance = 'Security & Compliance'; Dataverse = 'Power Platform Dataverse' }
         $unknown = T 'entra.unknownReason'
-        $skipRows = $skipped | Group-Object {
+        $keyed = @($skipped | ForEach-Object {
             $dd = $_.ResultDetail
-            $k = if ($dd -and $dd.TestSkipped) { [string]$dd.TestSkipped } else { $unknown }
-            # Free text from the test ("Custom") is used as the reason; markdown links [text](url) are shortened to text.
-            if ($k -eq 'Custom' -and $dd.SkippedReason) { ([string]$dd.SkippedReason) -replace '\[([^\]]+)\]\([^)]+\)', '$1' } else { $k }
-        } | Sort-Object Count -Descending | ForEach-Object {
-            $reason = if ($products.ContainsKey($_.Name)) { T 'entra.notLicensed' $products[$_.Name] } elseif ($_.Name -eq 'Error') { T 'entra.testError' } else { $_.Name }
+            $code = if ($_.PSObject.Properties.Name -contains 'ReasonCode') { [string]$_.ReasonCode } else { '' }
+            # The 2.x skip code first: Maester 3 still fills it for service and licence skips, so the licence names below keep working.
+            $k = if ($dd -and $dd.TestSkipped) { [string]$dd.TestSkipped } elseif ($code) { "reason:$code" } else { $unknown }
+            # Free text from the test ("Custom") is used as the reason, cleaned so that the same reason groups together: markdown links
+            # [text](url) become text, and a closing "See <link> ..." (different per test) is dropped. Known texts get a code.
+            if ($k -eq 'Custom' -and $dd.SkippedReason) {
+                $t = (([string]$dd.SkippedReason) -replace '\[([^\]]+)\]\([^)]+\)', '$1' -replace '^\s*Skipped:\s*', '' -replace '(?s)\s*\bSee\s+(https?://|CISA\b).*$', '').Trim()
+                $k = if ($t -match 'Dataverse connection was not established') { 'NotConnectedDataverse' }
+                    elseif ($t -match '^This test has been deprecated') { 'reason:Deprecated' }
+                    elseif ($t.Length -gt 200) { $t.Substring(0, 200) + '...' }
+                    else { $t }
+            }
+            [pscustomobject]@{ Key = $k; Name = $_.Name }
+        })
+        $skipRows = $keyed | Group-Object Key | Sort-Object Count -Descending | ForEach-Object {
+            $n = $_.Name
+            $reason = if ($products.ContainsKey($n)) { T 'entra.notLicensed' $products[$n] }
+                elseif ($n -eq 'Error') { T 'entra.testError' }
+                elseif ($n -match '^NotConnected(.+)$') { T 'entra.notConnected' $(if ($services.ContainsKey($Matches[1])) { $services[$Matches[1]] } else { $Matches[1] }) }
+                elseif ($n -match '^reason:(.+)$') { $key = "entra.reason.$($Matches[1])"; $txt = T $key; if ($txt -eq "[$key]") { $Matches[1] } else { $txt } }
+                else { $n }
             [pscustomobject]@{ Orsak = $reason; Antal = $_.Count; Exempel = ($_.Group | Select-Object -First 2 -ExpandProperty Name) -join '; ' }
         }
-        $licSkipped = @($skipped | Where-Object { $_.ResultDetail.TestSkipped -like 'NotLicensed*' }).Count
-        [void]$sb.Append('<h2>' + (Esc (T 'entra.skippedHeading' $skipped.Count)) + '</h2>' + (New-Callout (T 'entra.skippedNote.html' $licSkipped)) + (ConvertTo-HtmlTable $skipRows @(@{Name='Orsak';Label=(T 'col.reason')}, @{Name='Antal';Label=(T 'col.count');Num=$true}, @{Name='Exempel';Label=(T 'col.exampleTest')}) 25))
+        $licSkipped = @($keyed | Where-Object { $_.Key -like 'NotLicensed*' -or $_.Key -eq 'reason:LicenseNotFound' }).Count
+        $connSkipped = @($keyed | Where-Object { $_.Key -like 'NotConnected*' -or $_.Key -eq 'reason:ServiceNotConnected' }).Count
+        [void]$sb.Append('<h2>' + (Esc (T 'entra.skippedHeading' $skipped.Count)) + '</h2>' + (New-Callout (T 'entra.skippedNote.html' $licSkipped $connSkipped)) + (ConvertTo-HtmlTable $skipRows @(@{Name='Orsak';Label=(T 'col.reason')}, @{Name='Antal';Label=(T 'col.count');Num=$true}, @{Name='Exempel';Label=(T 'col.exampleTest')}) 30))
     }
+    # Maester 3 lists every test it knows, also those it did not run by design (preview, long-running, on-premises Active Directory).
+    $notRun = if ($mp -contains 'NotRunCount') { [int]$m.NotRunCount } else { 0 }
+    if ($notRun -gt 0) { [void]$sb.Append('<p class="muted">' + (Esc (T 'entra.notRunNote' $notRun)) + '</p>') }
     [void]$sb.Append('<h2>' + (Esc (T 'heading.deepDive')) + '</h2>')
     if ($d.MaesterHtml) { [void]$sb.Append('<p>' + (Esc (T 'entra.deepDiveText')) + ' ' + (New-ExtLink (Get-RelativeLink $d.MaesterHtml.FullName) $d.MaesterHtml.Name) + '</p>') }
     $sb.ToString()
@@ -721,7 +781,7 @@ function Get-AboutPageHtml($d, $Theme) {
     else { $lim.Add((T 'limit.personal')) }
     [void]$sb.Append('<ul>' + (($lim | ForEach-Object { "<li>$(Esc $_)</li>" }) -join '') + '</ul>')
 
-    $toolVersions = if ($LatestTools) { T 'about.toolsLatest' } else { T 'about.toolsTested' $GvVersion $Pins.Azqr $Pins.Maester $Pins.Pester $Pins.AzAccounts }
+    $toolVersions = if ($LatestTools) { T 'about.toolsLatest' } else { T 'about.toolsTested' $GvVersion $Pins.Azqr $Pins.Maester $Pins.AzAccounts $MinPwsh }
     $meta = @(
         [pscustomobject]@{ Falt = (T 'about.kit'); Varde = "v$KitVersion" },
         [pscustomobject]@{ Falt = (T 'about.ran'); Varde = $script:RunStart.ToString('yyyy-MM-dd HH:mm') },

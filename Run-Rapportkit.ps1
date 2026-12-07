@@ -17,7 +17,7 @@
                                - PowerShell 7           (winget, already in the bootstrap)
                                - azqr                   (winget, otherwise a direct download from GitHub)
                                - Azure Governance Visualizer (zip from GitHub, fixed version)
-                               - PowerShell modules Az.Accounts, AzAPICall, Pester 5.5+, Maester (PSGallery)
+                               - PowerShell modules Az.Accounts, AzAPICall, Maester 3 (PSGallery)
                              Every download is verified (size, zip integrity, expected files).
     Step 5  Sign-in          Az PowerShell and (optionally) Microsoft Graph, and a check of the management group
     Step 6  Governance Visualizer   Management groups, policies, role assignments
@@ -160,7 +160,7 @@ $TotalSteps = 10
 # Governance Visualizer is fetched as a fixed version (the one that was tested). Changed on purpose, not by accident.
 $GvVersion = '6.7.2'
 $GvUrl = "https://github.com/Azure/Azure-Governance-Visualizer/archive/refs/tags/$GvVersion.zip"
-$KitVersion = '1.5.3'
+$KitVersion = '1.6.0'
 
 # Tested (pinned) tool versions, and checksums (SHA256) for the zip files that are fetched directly. Every run then uses
 # the same tools that were tested, and a changed file is detected. Tools installed via winget are checked by winget
@@ -171,10 +171,15 @@ $Pins = @{
     GovVizSha256 = 'EA6E6F85846CD3D257A5D77558DDCC877198B42F99BA0B15A58715718CE80F86'
     AzAccounts   = '5.5.3'
     AzApiCall    = '1.4.1'
-    Pester       = '5.9.1'
-    Maester      = '2.3.0'
+    Maester      = '3.0.0'
 }
 if ($LatestTools) { foreach ($k in @($Pins.Keys)) { if ($k -ne 'AzApiCall') { $Pins[$k] = $null } } }
+# Maester 4 does not exist yet; a new major version can change the results again. Versions from 4.0.0 are therefore never
+# used, not even with -LatestTools or when one is already installed. Maester 2.x (another test engine) is not accepted either.
+$MaesterFrom = '3.0.0'
+$MaesterBelow = '4.0.0'
+# PowerShell 7.4 or later: Maester 3 does not load in older versions. An older PowerShell 7 is updated with winget.
+$MinPwsh = '7.4.0'
 $AzqrZipUrl = "https://github.com/Azure/azqr/releases/download/v.$($Pins.Azqr)/azqr-win-amd64.zip"
 
 # State needed at the end (sign-out). Set further down when the script signs in itself.
@@ -480,12 +485,19 @@ function Test-ActionAllowed($Perms, [string]$Action) {
 # Calls Azure Resource Manager via az rest (no az extension needed). On throttling (429) it waits and tries again, up to
 # 5 attempts in all. Throws an error with Azure's message if the call fails. The error text (stderr) is captured in the
 # same call, so a failed or throttled request is not sent a second time just to read the message.
+function ConvertFrom-UrlName([string]$Name) {
+    # Decodes a query parameter name until it no longer changes (at most three rounds): %2524expand -> %24expand -> $expand.
+    for ($i = 0; $i -lt 3; $i++) { $d = [uri]::UnescapeDataString($Name); if ($d -eq $Name) { break }; $Name = $d }
+    $Name
+}
+
 function Invoke-ArmRest([string]$Method, [string]$Url, $Body) {
     # The query string is sent as --url-parameters: an & in --url is otherwise split by cmd.exe (az is a .cmd file) and everything after it disappears.
-    # The values are decoded first, because az encodes them again.
+    # The values are decoded first, because az encodes them again. The names are decoded until nothing changes: Defender's nextLink
+    # can carry a name encoded twice (%2524expand for $expand), which Azure then refuses as double encoding.
     $base, $qs = $Url -split '\?', 2
     $azArgs = @('rest', '--method', $Method, '--url', $base, '-o', 'json')
-    if ($qs) { $azArgs += '--url-parameters'; $azArgs += @($qs -split '&' | Where-Object { $_ } | ForEach-Object { $kv = $_ -split '=', 2; if ($kv.Count -eq 2) { '{0}={1}' -f $kv[0], [uri]::UnescapeDataString($kv[1]) } else { $_ } }) }
+    if ($qs) { $azArgs += '--url-parameters'; $azArgs += @($qs -split '&' | Where-Object { $_ } | ForEach-Object { $kv = $_ -split '=', 2; if ($kv.Count -eq 2) { '{0}={1}' -f (ConvertFrom-UrlName $kv[0]), [uri]::UnescapeDataString($kv[1]) } else { $_ } }) }
     $tmp = $null
     if ($Body) {
         $tmp = Join-Path $env:TEMP ('azrest-' + [guid]::NewGuid().ToString('N') + '.json')
@@ -676,7 +688,9 @@ function Invoke-SessionCleanup {
 
 # Version of an installed module (highest), or $null.
 function Get-ModuleVersionText([string]$Name) {
-    $m = Get-Module -ListAvailable -Name $Name | Sort-Object Version -Descending | Select-Object -First 1
+    # The loaded version is the one that ran (several can be installed, for example Maester 2.x next to 3.x); else the highest installed.
+    $m = Get-Module -Name $Name | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $m) { $m = Get-Module -ListAvailable -Name $Name | Sort-Object Version -Descending | Select-Object -First 1 }
     if ($m) { $m.Version.ToString() } else { $null }
 }
 
@@ -696,9 +710,28 @@ function Get-SourceStates {
 
 # Machine-readable summary of the run (run-summary.json in the result folder): evidence of what was run, with which
 # versions, how long it took and how it went.
+# -ReportOnly only rebuilds the report from an earlier run, so that run's summary is the evidence of what was collected:
+# it is kept, and the rebuild is added to it under reportRebuilds. Before 1.6.0 the rebuild replaced it, and a package
+# made with -ReportOnly then had a summary without results or sources.
 function Write-RunSummary([int]$Code) {
     if (-not $RunDir -or -not (Test-Path $RunDir)) { return }
+    $file = Join-Path $RunDir 'run-summary.json'
     $end = Get-Date
+    if ($ReportOnly -and (Test-Path -LiteralPath $file)) {
+        try {
+            $old = Get-Content -LiteralPath $file -Raw -Encoding utf8 | ConvertFrom-Json
+            $list = @(if ($old.PSObject.Properties['reportRebuilds']) { $old.reportRebuilds })
+            $list += [pscustomobject][ordered]@{
+                kitVersion = $KitVersion; startedAt = $script:RunStart.ToString('s'); finishedAt = $end.ToString('s')
+                durationSeconds = [math]::Round(($end - $script:RunStart).TotalSeconds, 1); exitCode = $Code
+                powershell = $PSVersionTable.PSVersion.ToString(); computer = $env:COMPUTERNAME; warnings = @($Warnings)
+            }
+            $old | Add-Member -NotePropertyName reportRebuilds -NotePropertyValue $list -Force
+            $old | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $file -Encoding utf8
+        }
+        catch { }   # an unreadable summary is left as it is rather than replaced by one without results
+        return
+    }
     $obj = [ordered]@{
         kitVersion      = $KitVersion
         startedAt       = $script:RunStart.ToString('s')
@@ -709,13 +742,13 @@ function Write-RunSummary([int]$Code) {
         period          = $Period
         options         = [ordered]@{ hidePersonalData = [bool]$HidePersonalData; latestTools = [bool]$LatestTools; offline = [bool]$Offline; skipGovViz = [bool]$SkipGovViz; skipAzqr = [bool]$SkipAzqr; skipMaester = [bool]$SkipMaester; skipPortal = [bool]$SkipPortal; managementGroupId = $ManagementGroupId; maxPortalSubscriptions = $MaxPortalSubscriptions }
         environment     = [ordered]@{ os = [Environment]::OSVersion.VersionString; powershell = $PSVersionTable.PSVersion.ToString(); computer = $env:COMPUTERNAME }
-        tools           = [ordered]@{ governanceVisualizer = $GvVersion; azqrPinned = $Pins.Azqr; azAccounts = (Get-ModuleVersionText 'Az.Accounts'); maester = (Get-ModuleVersionText 'Maester'); pester = (Get-ModuleVersionText 'Pester') }
+        tools           = [ordered]@{ governanceVisualizer = $GvVersion; azqrPinned = $Pins.Azqr; azAccounts = (Get-ModuleVersionText 'Az.Accounts'); maester = (Get-ModuleVersionText 'Maester') }
         sources         = Get-SourceStates
         results         = @($Status.Keys | ForEach-Object { [ordered]@{ name = $_; state = $Status[$_].State; note = $Status[$_].Note } })
         steps           = @($script:StepLog.Keys | ForEach-Object { [ordered]@{ step = [int]$_; title = $script:StepLog[$_].Title; seconds = $script:StepLog[$_].Seconds } })
         warnings        = @($Warnings)
     }
-    try { $obj | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $RunDir 'run-summary.json') -Encoding utf8 } catch { }
+    try { $obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $file -Encoding utf8 } catch { }
 }
 
 # How many Microsoft Graph requests gave up after retries ("Too many retries") in the console log, counted from byte $FromByte on
@@ -818,11 +851,13 @@ function Get-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1024) {
 
 # Installs a program with winget and then checks that the command actually exists.
 # (winget exit codes are unclear, so we rely on the check that the program can be found.)
-function Install-WithWinget([string]$Name, [string]$Id, [string]$Command, [string]$ManualUrl, [string]$Version) {
+function Install-WithWinget([string]$Name, [string]$Id, [string]$Command, [string]$ManualUrl, [string]$Version, [switch]$Upgrade) {
     if (-not (Test-Cmd winget)) {
-        Fail "$Name is missing and winget does not exist, so it cannot be installed automatically." "Install $Name manually ($ManualUrl), open a NEW PowerShell window and run the script again."
+        $what = if ($Upgrade) { 'too old' } else { 'missing' }
+        Fail "$Name is $what and winget does not exist, so it cannot be installed automatically." "Install $Name manually ($ManualUrl), open a NEW PowerShell window and run the script again."
     }
-    $wa = @('install', '--id', $Id, '--exact', '--source', 'winget', '--silent', '--accept-package-agreements', '--accept-source-agreements')
+    $verb = if ($Upgrade) { 'upgrade' } else { 'install' }
+    $wa = @($verb, '--id', $Id, '--exact', '--source', 'winget', '--silent', '--accept-package-agreements', '--accept-source-agreements')
     if ($Version) { $wa += @('--version', $Version) }
     Write-Action "winget $($wa -join ' ')  (may open an approval window: choose Yes)"
     winget @wa | Out-Host
@@ -866,11 +901,55 @@ function Install-AzureCli {
     Write-Ok 'Azure CLI installed'
 }
 
+# Major.minor.patch of a PowerShell version as [version], for comparisons that work the same in Windows PowerShell 5.1
+# ([version]) and PowerShell 7 ([semver], also with a suffix like "7.5.0-preview.3"). $null when it cannot be read.
+function ConvertTo-PlainVersion($Version) {
+    if ($null -eq $Version) { return $null }
+    $m = [regex]::Match([string]$Version, '^\s*(\d+)\.(\d+)(?:\.(\d+))?')
+    if (-not $m.Success) { return $null }
+    $patch = if ($m.Groups[3].Success) { $m.Groups[3].Value } else { '0' }
+    [version]('{0}.{1}.{2}' -f $m.Groups[1].Value, $m.Groups[2].Value, $patch)
+}
+
+# The version of the PowerShell 7 that "pwsh" starts, or $null if there is none.
+function Get-PwshVersion {
+    if (-not (Test-Cmd pwsh)) { return $null }
+    try { ConvertTo-PlainVersion (& pwsh -NoProfile -NoLogo -Command '$PSVersionTable.PSVersion.ToString()' 2>$null | Select-Object -First 1) }
+    catch { $null }
+}
+
+# The version range in NuGet notation for Save-PSResource: [min,max) where max counts as "lower than". $null when there is
+# neither a pin nor a range (then the latest version is fetched).
+function Get-VersionRange([string]$Pin, [string]$MinVersion, [string]$MaxVersion) {
+    if ($Pin) { return $Pin }
+    if ($MinVersion -and $MaxVersion) { return "[$MinVersion,$MaxVersion)" }
+    if ($MinVersion) { return "[$MinVersion,)" }
+    if ($MaxVersion) { return "(,$MaxVersion)" }
+    $null
+}
+
+# The highest version that is still lower than $MaxVersion, for the commands whose maximum counts as "up to and including"
+# (Save-Module -MaximumVersion, Import-Module -MaximumVersion): 3.0.0 gives 2.9999.9999, 1.5.0 gives 1.4.9999, 1.5.2 gives 1.5.1.
+function Get-InclusiveMaxVersion([string]$MaxVersion) {
+    $v = [version]$MaxVersion
+    $build = [math]::Max(0, $v.Build)
+    if ($build -gt 0) { return '{0}.{1}.{2}' -f $v.Major, $v.Minor, ($build - 1) }
+    if ($v.Minor -gt 0) { return '{0}.{1}.9999' -f $v.Major, ($v.Minor - 1) }
+    '{0}.9999.9999' -f ($v.Major - 1)
+}
+
+# Loads Maester within the accepted range (3.x) before any Maester command is called. Otherwise PowerShell loads a version by
+# itself at the first command (Connect-Maester): the highest installed, which can be an untested 4.x, or a 2.x that is still
+# installed next to 3.x (Maester warns that the two conflict).
+function Import-MaesterModule {
+    Import-Module -Name Maester -MinimumVersion $MaesterFrom -MaximumVersion (Get-InclusiveMaxVersion $MaesterBelow) -ErrorAction Stop
+}
+
 # Fetches a PowerShell module into our own module folder ($ModDir) and checks that it can be found.
 # A separate folder is used to avoid problems when Documents is redirected to OneDrive.
 # $MinVersion/$MaxVersion = accepted range for already installed versions (max counts as "lower than"). If there is no
 # accepted version $Pin (the tested version) is fetched, or the latest within the range if $Pin is missing (-LatestTools).
-# The version is checked: Windows has for example a built-in Pester 3.4 that is no use to Maester (needs 5.5+).
+# The version is checked: an installed module outside the range (for example Maester 2.x) is not used.
 function Install-PsModule([string]$Name, [string]$Pin, [string]$MinVersion, [string]$MaxVersion) {
     # The installed versions of the module that are within the accepted range, highest first.
     $accepted = {
@@ -881,14 +960,25 @@ function Install-PsModule([string]$Name, [string]$Pin, [string]$MinVersion, [str
     if (Test-Path "$ToolsDir\modules\$Name") {            # offline-bundle
         Write-Action "Copying module $Name from tools\modules"
         Copy-Item "$ToolsDir\modules\$Name" $ModDir -Recurse -Force
+        # The modules it requires (Maester: Microsoft.Graph.Authentication) are folders of their own in the bundle.
+        foreach ($psd in @(Get-ChildItem "$ToolsDir\modules\$Name" -Recurse -Filter "$Name.psd1" -File -ErrorAction SilentlyContinue)) {
+            try { $req = (Import-PowerShellDataFile -LiteralPath $psd.FullName).RequiredModules } catch { $req = @() }
+            foreach ($r in @($req)) {
+                $dep = if ($r -is [hashtable]) { $r.ModuleName } else { [string]$r }
+                if ($dep -and (Test-Path "$ToolsDir\modules\$dep") -and -not (Test-Path (Join-Path $ModDir $dep))) {
+                    Write-Action "Copying module $dep (required by $Name) from tools\modules"
+                    Copy-Item "$ToolsDir\modules\$dep" $ModDir -Recurse -Force
+                }
+            }
+        }
     }
     elseif (-not $Offline) {
         Write-Action "Fetching module $Name $Pin from PowerShell Gallery"
         try {
             if (Get-Command Save-PSResource -ErrorAction SilentlyContinue) {
                 $p = @{ Name = $Name; Path = $ModDir; TrustRepository = $true; Quiet = $true }
-                if ($Pin) { $p.Version = $Pin }
-                elseif ($MinVersion) { $p.Version = if ($MaxVersion) { "[$MinVersion,$MaxVersion)" } else { "[$MinVersion,)" } }
+                $range = Get-VersionRange $Pin $MinVersion $MaxVersion
+                if ($range) { $p.Version = $range }
                 Save-PSResource @p
             }
             else {
@@ -897,7 +987,7 @@ function Install-PsModule([string]$Name, [string]$Pin, [string]$MinVersion, [str
                 if ($Pin) { $p.RequiredVersion = $Pin }
                 else {
                     if ($MinVersion) { $p.MinimumVersion = $MinVersion }
-                    if ($MaxVersion) { $p.MaximumVersion = $MaxVersion }
+                    if ($MaxVersion) { $p.MaximumVersion = Get-InclusiveMaxVersion $MaxVersion }
                 }
                 Save-Module @p
             }
@@ -931,18 +1021,37 @@ function Import-CsvChecked([string]$Path, [string[]]$Required, [string]$Delimite
 }
 
 # ===========================================================================
-# Bootstrap: everything below requires PowerShell 7. If the script runs in Windows PowerShell 5.1
-# PowerShell 7 is installed and the script is restarted there with the same parameters.
+# Bootstrap: everything below requires PowerShell 7.4 or later. If the script runs in Windows PowerShell 5.1,
+# PowerShell 7 is installed (or updated, if it is older than 7.4) and the script is restarted there with the same parameters.
+# A script that already runs in an older PowerShell 7 cannot update the PowerShell it runs in, so it says how to proceed.
 # ===========================================================================
+$runningVersion = ConvertTo-PlainVersion $PSVersionTable.PSVersion
+if ($PSVersionTable.PSVersion.Major -ge 7 -and $runningVersion -lt [version]$MinPwsh) {
+    Write-Host ''
+    Write-Host '=== The run was aborted ===' -ForegroundColor Red
+    Write-Host "  This is PowerShell $runningVersion. The kit needs PowerShell $MinPwsh or later (Maester 3 does not load in older versions)."
+    Write-Host '  How to proceed: start the script from Windows PowerShell (powershell.exe) instead, and it updates PowerShell 7 itself. Or update it with: winget upgrade --id Microsoft.PowerShell --exact. Then open a NEW window and run the script again.' -ForegroundColor Yellow
+    exit 1
+}
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     Write-Host ''
-    Write-Host '=== Starting: PowerShell 7 is required ===' -ForegroundColor Cyan
-    Write-Host '    You are running Windows PowerShell 5.1. The tools require PowerShell 7.' -ForegroundColor DarkCyan
+    Write-Host "=== Starting: PowerShell $MinPwsh or later is required ===" -ForegroundColor Cyan
+    Write-Host "    You are running Windows PowerShell 5.1. The tools require PowerShell $MinPwsh or later." -ForegroundColor DarkCyan
     try {
         Update-SessionPath
-        if (-not (Test-Cmd pwsh)) {
-            if ($NoInstall -or $Offline) { Fail 'PowerShell 7 is missing and installation is turned off (-NoInstall/-Offline).' 'Install PowerShell 7 (https://aka.ms/powershell) and run the script again.' }
+        $pwshVersion = Get-PwshVersion
+        if (-not $pwshVersion) {
+            if ($NoInstall -or $Offline) { Fail 'PowerShell 7 is missing and installation is turned off (-NoInstall/-Offline).' "Install PowerShell $MinPwsh or later (https://aka.ms/powershell) and run the script again." }
             Install-WithWinget 'PowerShell 7' 'Microsoft.PowerShell' 'pwsh' 'https://aka.ms/powershell'
+        }
+        elseif ($pwshVersion -lt [version]$MinPwsh) {
+            if ($NoInstall -or $Offline) { Fail "PowerShell 7 is version $pwshVersion and updating is turned off (-NoInstall/-Offline)." "Update PowerShell 7 to $MinPwsh or later (https://aka.ms/powershell) and run the script again." }
+            Write-Action "PowerShell 7 is version $pwshVersion; updating it to the latest version (Maester 3 needs $MinPwsh or later)"
+            Install-WithWinget 'PowerShell 7' 'Microsoft.PowerShell' 'pwsh' 'https://aka.ms/powershell' -Upgrade
+        }
+        $pwshVersion = Get-PwshVersion
+        if (-not $pwshVersion -or $pwshVersion -lt [version]$MinPwsh) {
+            Fail "PowerShell 7 is still version $pwshVersion after the update." "Close all other PowerShell 7 windows (also tabs in Windows Terminal), run the script again, or update manually: winget upgrade --id Microsoft.PowerShell --exact."
         }
     }
     catch {
@@ -1123,8 +1232,7 @@ try {
             foreach ($m in 'Az.Accounts', 'AzAPICall') { if (-not (Get-Module -ListAvailable -Name $m)) { $need.Add("module $m (PSGallery)") } }
         }
         if (-not $SkipMaester) {
-            if (-not (Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -ge [version]'5.5.0' })) { $need.Add('module Pester 5.5+ (PSGallery)') }
-            if (-not (Get-Module -ListAvailable -Name Maester)) { $need.Add('module Maester (PSGallery)') }
+            if (-not (Get-Module -ListAvailable -Name Maester | Where-Object { $_.Version -ge [version]$MaesterFrom -and $_.Version -lt [version]$MaesterBelow })) { $need.Add("module Maester $($Pins.Maester) (PSGallery)") }
         }
         if (-not $need.Count) { Add-Check 'OK' 'Tools' 'everything needed already exists on the computer' }
         elseif ($NoInstall) { Add-Check 'MISSING' 'Tools' "missing but -NoInstall is set: $($need -join ', ')" }
@@ -1253,7 +1361,7 @@ try {
         Write-Step 4 'Fetching and installing dependencies' 'Only what is missing on this computer. The first time it takes 5-10 minutes.'
         if ($NoInstall) { Write-Warn2 '-NoInstall: skipping all fetching and installation.' }
         if ($LatestTools) { Write-Warn2 '-LatestTools: the latest versions are used and checksums are skipped. The result is not tested with these.' }
-        else { Write-Action ("Tested versions: azqr {0}, Governance Visualizer {1}, Maester {2}, Pester {3}, Az.Accounts {4}" -f $Pins.Azqr, $GvVersion, $Pins.Maester, $Pins.Pester, $Pins.AzAccounts) }
+        else { Write-Action ("Tested versions: azqr {0}, Governance Visualizer {1}, Maester {2}, Az.Accounts {3}, PowerShell {4} or later" -f $Pins.Azqr, $GvVersion, $Pins.Maester, $Pins.AzAccounts, $MinPwsh) }
 
         # (Azure CLI was already installed in step 3.)
 
@@ -1326,13 +1434,11 @@ try {
             catch { Set-Status 'Governance Visualizer' 'Failed' (Get-ErrorText $_); Write-Warn2 (Get-ErrorText $_); $SkipGovViz = $true }
         }
 
-        # Maester + Pester (the test framework Maester is built on).
+        # Maester 3 (its own test engine: the tests ship in the module, and Pester is not needed).
         if (-not $SkipMaester) {
             try {
-                if ($NoInstall -and -not (Get-Module -ListAvailable -Name Maester)) { Fail 'Maester is missing (-NoInstall is set).' 'Run again without -NoInstall.' }
-                # Maester requires Pester 5.5 or later. Pester 6 is kept out because Maester is tested against 5.x.
-                Install-PsModule 'Pester' -Pin $Pins.Pester -MinVersion '5.5.0' -MaxVersion '6.0.0'
-                Install-PsModule 'Maester' -Pin $Pins.Maester -MinVersion $Pins.Maester
+                if ($NoInstall -and -not (Get-Module -ListAvailable -Name Maester | Where-Object { $_.Version -ge [version]$MaesterFrom -and $_.Version -lt [version]$MaesterBelow })) { Fail "Maester $MaesterFrom or later is missing (-NoInstall is set)." 'Run again without -NoInstall.' }
+                Install-PsModule 'Maester' -Pin $Pins.Maester -MinVersion $MaesterFrom -MaxVersion $MaesterBelow
             }
             catch { Set-Status 'Maester' 'Failed' (Get-ErrorText $_); Write-Warn2 (Get-ErrorText $_); $SkipMaester = $true }
         }
@@ -1376,7 +1482,7 @@ try {
             try { $ans = Read-Host '  Sign in to Microsoft Graph for Maester now? (y/N)' } catch { $ans = 'n' }
             if ($ans -notmatch '^[jJyY]') { $SkipMaester = $true; Set-Status 'Maester' 'Skipped' 'Opted out at the sign-in question. Run again and answer y, or use -SkipMaester.' }
             else {
-                try { Connect-Maester -TenantId $TenantId | Out-Null; $graphByUs = $true; Write-Ok 'Microsoft Graph signed in' }
+                try { Import-MaesterModule; Connect-Maester -TenantId $TenantId | Out-Null; $graphByUs = $true; Write-Ok 'Microsoft Graph signed in' }
                 catch {
                     $SkipMaester = $true
                     Set-Status 'Maester' 'Failed' ("Graph sign-in failed: $($_.Exception.Message) A Global Administrator needs to give admin consent for 'Microsoft Graph Command Line Tools'. Then run the script again." + (Get-SignInHelp $_.Exception.Message))
@@ -1536,12 +1642,10 @@ try {
         else {
             try {
                 Push-Location $Dirs.maester
-                Import-Module Maester -ErrorAction Stop
-                $testsDir = Join-Path $Dirs.maester 'maester-tests'
-                # -Path is given explicitly: without it the tests end up in the process's working folder (for example C:\Windows\System32 when run as admin).
-                if (-not (Test-Path $testsDir)) { Write-Action 'Fetching Maester''s test suite (Install-MaesterTests)'; Install-MaesterTests -Path $testsDir }
-                if (-not (Test-Path $testsDir)) { throw 'Maester''s test suite was not fetched (the folder maester-tests is missing). Check the internet connection and run again.' }
-                Write-Action 'Running Invoke-Maester'
+                Import-MaesterModule
+                # Maester 3 runs its built-in tests from the module: no test folder is fetched. A maester-tests folder left by an
+                # earlier run with Maester 2.x is not passed on (Maester skips such copies anyway, with a warning).
+                Write-Action "Running Invoke-Maester (Maester $((Get-Module Maester).Version))"
                 $mtOut = Join-Path $Dirs.maester 'test-results'
                 $mtJson = Join-Path $mtOut 'maester.json'
                 New-Item -ItemType Directory -Force $mtOut | Out-Null      # the folder must exist before Maester writes there
@@ -1550,7 +1654,13 @@ try {
                 $mtStarted = Get-Date
                 $consoleLog = Join-Path $RunDir 'rapportkit-console.log'
                 $consoleFrom = if (Test-Path -LiteralPath $consoleLog) { (Get-Item -LiteralPath $consoleLog).Length } else { 0 }
-                $res = Invoke-Maester -Path $testsDir -OutputFolder $mtOut -OutputJsonFile $mtJson -NonInteractive -PassThru | Select-Object -Last 1
+                # No telemetry: without -DisableTelemetry Maester sends usage statistics on every run (Maester 3: a hashed tenant ID
+                # to api.maester.dev, and for now also the tenant ID itself to PostHog). The environment variable covers Maester's
+                # other commands. -SkipVersionCheck: no question to upgrade to a version the kit has not been tested with.
+                # -Config makes the run hermetic: a maester-config.json in a parent folder or MAESTER_CONFIG cannot change it.
+                $env:MAESTER_DISABLE_TELEMETRY = '1'
+                $mtConfig = @{ Metadata = @{ Collector = 'azure-rapportkit'; CollectorVersion = $KitVersion } }
+                $res = Invoke-Maester -OutputFolder $mtOut -OutputJsonFile $mtJson -Config $mtConfig -NonInteractive -PassThru -DisableTelemetry -SkipVersionCheck | Select-Object -Last 1
                 $mtFresh = @(Get-ChildItem -LiteralPath $mtOut -Filter 'TestResults-*.json' -ErrorAction SilentlyContinue | Where-Object LastWriteTime -ge $mtStarted)
                 if (-not (Test-Path $mtJson) -and -not $mtFresh) {
                     # Maester wrote no JSON file. If there is a result object we write a summary of our own from it.
@@ -1558,7 +1668,8 @@ try {
                         Add-Warning 'Maester wrote no maester.json (may be due to blocked writing, see the README). Summarising from the result object instead.'
                         [pscustomobject]@{
                             PassedCount = $res.PassedCount; FailedCount = $res.FailedCount; SkippedCount = $res.SkippedCount
-                            Tests = @($res.Tests | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Name = $_.Name; Result = $_.Result } })
+                            ErrorCount = $res.ErrorCount; InvestigateCount = $res.InvestigateCount; NotRunCount = $res.NotRunCount
+                            Tests = @($res.Tests | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Name = $_.Name; Result = $_.Result; Severity = $_.Severity; ReasonCode = $_.ReasonCode } })
                         } | ConvertTo-Json -Depth 4 | Set-Content $mtJson -Encoding utf8
                     }
                     else {
@@ -1591,6 +1702,7 @@ try {
             $portalErrors = [System.Collections.Generic.List[string]]::new()
             $portalOk = 0
             $srcFail = @{ plans = 0; secureScore = 0; secureScoreControls = 0; recommendations = 0; cost = 0 }   # failed subscriptions per source (for run-summary.json)
+            $recIncomplete = 0   # subscriptions where a later page of the recommendation list could not be read
             # A file is only written when its source gave rows, so the files of an earlier run in the same folder are removed first:
             # otherwise a source that fails or is empty this time would show the old data in the report as if it were new.
             foreach ($old in 'defender-planer.csv', 'secure-score.csv', 'secure-score-kontroller.csv', 'defender-rekommendationer.csv', 'kostnad.csv') {
@@ -1645,7 +1757,9 @@ try {
                         $pages = 0; $seen = @{}; $seenIds = @{}
                         while ($url -and $pages -lt 30 -and -not $seen.ContainsKey($url)) {
                             $seen[$url] = $true; $pages++
-                            $r = Invoke-ArmRest 'GET' $url
+                            # A later page that fails does not throw away the pages already read: the list is then incomplete (Partial).
+                            try { $r = Invoke-ArmRest 'GET' $url }
+                            catch { if ($pages -eq 1) { throw }; $recIncomplete++; $portalErrors.Add("Defender recommendations ($sname): only the first $($pages - 1) page(s) could be read: $($_.Exception.Message)"); break }
                             foreach ($a in @($r.value)) {
                                 # Defender can return the same page again via a nextLink that points at itself: skip duplicates.
                                 if ($a.id -and $seenIds.ContainsKey($a.id)) { continue }
@@ -1699,6 +1813,7 @@ try {
                 foreach ($k in 'plans', 'secureScore', 'secureScoreControls', 'recommendations', 'cost') {
                     $st = if ($srcFail[$k] -eq 0) { 'OK' } elseif ($srcFail[$k] -ge $subs.Count) { 'Failed' } else { 'Partial' }
                     $note = if ($srcFail[$k]) { "$($srcFail[$k]) of $($subs.Count) subscriptions failed" } else { '' }
+                    if ($k -eq 'recommendations' -and $recIncomplete) { if ($st -eq 'OK') { $st = 'Partial' }; $note = ($note + " The list is incomplete for $recIncomplete of $($subs.Count) subscriptions.").Trim() }
                     if ($k -eq 'recommendations' -and $ctrlUnhealthy -gt $recUnhealthy) { if ($st -eq 'OK') { $st = 'Partial' }; $note = ($note + " The controls report $ctrlUnhealthy unhealthy resources, the list holds $recUnhealthy.").Trim() }
                     $script:PortalSources[$k] = [ordered]@{ state = $st; note = $note }
                 }

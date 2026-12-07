@@ -23,10 +23,10 @@ Open PowerShell or PowerShell ISE and paste the block below. It downloads the co
 $dest = Join-Path $env:USERPROFILE 'rapportkit-kit'
 $zip  = Join-Path $env:TEMP 'azure-rapportkit.zip'
 New-Item -ItemType Directory -Force $dest | Out-Null
-Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.5.3.zip' -OutFile $zip
+Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.6.0.zip' -OutFile $zip
 Expand-Archive $zip $dest -Force
 Get-ChildItem $dest -Recurse | Unblock-File
-$script = Join-Path $dest 'azure-rapportkit-1.5.3\Run-Rapportkit.ps1'
+$script = Join-Path $dest 'azure-rapportkit-1.6.0\Run-Rapportkit.ps1'
 $arg = '-NoExit -ExecutionPolicy Bypass -File "' + $script + '"'
 Start-Process powershell -ArgumentList $arg
 ```
@@ -47,7 +47,7 @@ If you prefer git: `git clone https://github.com/marcurell/azure-rapportkit.git`
 
 ## Run the script
 
-Open an ordinary PowerShell window (not ISE) in the folder with the script. Windows PowerShell 5.1 is enough: the script installs PowerShell 7 and restarts itself there. Run:
+Open an ordinary PowerShell window (not ISE) in the folder with the script. Windows PowerShell 5.1 is enough: the script installs PowerShell 7 (or updates it, if it is older than 7.4) and restarts itself there. Run:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -80,11 +80,11 @@ Everything ends up in `<result folder>\<year-month>\`:
 | `struktur\` | Management groups, virtual networks, peerings and network nodes as CSV |
 | `rapportkit.log` | Clean log with timestamp and level |
 | `rapportkit-console.log` | The whole console output including the tools' text (troubleshooting; not included in the zip) |
-| `run-summary.json` | Machine-readable summary: versions, time per step, status, warnings, exit code |
+| `run-summary.json` | Machine-readable summary: versions, time per step, status, warnings, exit code. `-ReportOnly` keeps the original run's summary and adds the rebuild under `reportRebuilds` |
 
 (The CSV files keep Swedish column names and file names: they are a data format shared with older runs.)
 
-Outside the folder: `rapportkit_<tenant>_<year-month>.zip.rkenc` with a `.sha256` file, so that the recipient can check that the file arrived unchanged (turn off with `-NoZip`). The zip holds the newest run of each tool, not Maester's test suite; earlier runs in the same folder stay on the disk. Encryption is **optional**: the script asks at the start whether the package should be encrypted, and if you answer yes the file is **password-encrypted** (AES-256) with a password you enter (at least 12 characters, confirmed twice). If you answer no (or use `-NoEncrypt`) you get an ordinary `.zip`. Whoever runs it sends the file and the password by **different routes** (for example the file by e-mail and the password by SMS). The recipient unpacks with `Unprotect-Rapportkit.ps1` (see below). The folder with unencrypted results stays on the computer that ran the script and should be deleted when it is no longer needed. `-NoEncrypt` gives an ordinary zip (only if the result does not leave the computer).
+Outside the folder: `rapportkit_<tenant>_<year-month>.zip.rkenc` with a `.sha256` file, so that the recipient can check that the file arrived unchanged (turn off with `-NoZip`). The zip holds the newest run of each tool; earlier runs in the same folder stay on the disk. Encryption is **optional**: the script asks at the start whether the package should be encrypted, and if you answer yes the file is **password-encrypted** (AES-256) with a password you enter (at least 12 characters, confirmed twice). If you answer no (or use `-NoEncrypt`) you get an ordinary `.zip`. Whoever runs it sends the file and the password by **different routes** (for example the file by e-mail and the password by SMS). The recipient unpacks with `Unprotect-Rapportkit.ps1` (see below). The folder with unencrypted results stays on the computer that ran the script and should be deleted when it is no longer needed. `-NoEncrypt` gives an ordinary zip (only if the result does not leave the computer).
 
 ### Unpack an encrypted package
 
@@ -92,7 +92,7 @@ Outside the folder: `rapportkit_<tenant>_<year-month>.zip.rkenc` with a `.sha256
 .\Unprotect-Rapportkit.ps1 -Path C:\Temp\rapportkit_00000000_2026-10.zip.rkenc
 ```
 
-The script checks the `.sha256` file if it is next to the package, asks for the password and unpacks in a folder next to the file. A wrong password or a modified file gives a clear error. The format is our own, but built only on standard .NET functions: PBKDF2-HMAC-SHA256 (600,000 iterations) for the keys, AES-256-CBC and HMAC-SHA256 (encrypt-then-MAC). It has not been reviewed by a third party: choose a long password.
+The script checks the `.sha256` file if it is next to the package, asks for the password and unpacks in a folder next to the file. A wrong password or a modified file gives a clear error. When the package has paths longer than 260 characters (Governance Visualizer names its files after the policies), Windows PowerShell 5.1 unpacks with `tar.exe`, which comes with Windows. If the unpacking still fails, the decrypted zip is kept next to the destination folder. The format is our own, but built only on standard .NET functions: PBKDF2-HMAC-SHA256 (600,000 iterations) for the keys, AES-256-CBC and HMAC-SHA256 (encrypt-then-MAC). It has not been reviewed by a third party: choose a long password.
 
 **Sign-out:** the script signs out of the sessions (Azure CLI, Azure PowerShell, Microsoft Graph) that it created itself when it is done. A sign-in that existed before is not touched. Turn off with `-KeepLogin`.
 
@@ -108,7 +108,7 @@ The look is **the files in the folder `branding\`** (`theme.json`, logo, backgro
 
 See [branding/README.md](branding/README.md) for the files and the fields in `theme.json`. If something is missing or invalid, built-in defaults are used and the script warns. An example of another profile is in `branding-exempel\neutral`.
 
-**The tools' own reports** (Governance Visualizer, Maester, azqr's Excel) cannot be restyled, so they are linked as further reading and open in a new window. Note that Governance Visualizer's own report fetches its style, scripts and icons from the internet (among others `www.azadvertizer.net` and `cdnjs.cloudflare.com`), and therefore does not display correctly offline. The pages in this kit make no external calls. Governance Visualizer is run with `-StatsOptOut`, so it sends no usage statistics to Microsoft.
+**The tools' own reports** (Governance Visualizer, Maester, azqr's Excel) cannot be restyled, so they are linked as further reading and open in a new window. Note that Governance Visualizer's own report fetches its style, scripts and icons from the internet (among others `www.azadvertizer.net` and `cdnjs.cloudflare.com`), and therefore does not display correctly offline. The pages in this kit make no external calls. Governance Visualizer is run with `-StatsOptOut`, so it sends no usage statistics to Microsoft, and Maester with `-DisableTelemetry`, so it sends no usage statistics either (without it, Maester sends the tenant ID to its statistics services on every run; kit versions before 1.6.0 did not turn this off).
 
 ## Anonymized report
 
@@ -154,11 +154,11 @@ If the account only has access to one subscription Governance Visualizer fails t
 1. **Preparation**: tenant ID, result folders, log file.
 2. **Pre-flight**: checks tools, network (GitHub, PowerShell Gallery, sign-in, Azure, Graph), disk space and whether questions can be answered, before anything is fetched. If something is missing it is shown clearly and you choose whether to continue anyway.
 3. **Azure CLI, sign-in and role check**: installs Azure CLI if it is missing, signs in and checks the roles of the account (Azure and Entra). If roles are missing you get the instruction and choose to stop or continue.
-4. **Dependencies**: fetches what is missing, in **pinned, tested versions**. PowerShell 7 and azqr via winget (azqr otherwise directly from GitHub), Azure CLI via winget or, if winget is missing, as a signed installer file (MSI) directly from Microsoft (requires administrator approval), Governance Visualizer as a zip from GitHub and modules from the PowerShell Gallery to `<result folder>\_modules`. The zip files are checked against SHA256 checksums, and a changed file stops the run (see `-AllowUnverified`). A module that already exists on the computer in an accepted version is used as it is, also when it is newer than the tested one (Az.Accounts 5.5.3 or later, AzAPICall 1.2.4 or later, Pester 5.5 to 5.x, Maester 2.3.0 or later); `run-summary.json` in the result folder records which versions ran.
+4. **Dependencies**: fetches what is missing, in **pinned, tested versions**. PowerShell 7.4 or later and azqr via winget (azqr otherwise directly from GitHub), Azure CLI via winget or, if winget is missing, as a signed installer file (MSI) directly from Microsoft (requires administrator approval), Governance Visualizer as a zip from GitHub and modules from the PowerShell Gallery to `<result folder>\_modules`. The zip files are checked against SHA256 checksums, and a changed file stops the run (see `-AllowUnverified`). A module that already exists on the computer in an accepted version is used as it is, also when it is newer than the tested one (Az.Accounts 5.5.3 or later, AzAPICall 1.2.4 or later, Maester 3.x; Maester 2.x, which is another test engine, and a future 4.x are not used); `run-summary.json` in the result folder records which versions ran.
 5. **Sign-in**: Az PowerShell and optionally Microsoft Graph. Then it is checked whether the account can read the management group that Governance Visualizer starts at.
 6. **Governance Visualizer**
 7. **azqr**
-8. **Maester**
+8. **Maester** 3: the tests ship in the module (no test folder is fetched and Pester is not needed). The run has a configuration of its own, so a `maester-config.json` on the computer does not change it.
 9. **Defender, cost and structure**: also fetches the management group tree and the network (virtual networks, peerings, firewalls and gateways) via Azure Resource Graph, read-only, for the Structure report page. Defender and cost: automatically fetches Defender plans, Secure Score (also per control), Defender recommendations and cost per month for the last 12 months, via Azure Resource Manager (read-only). Saved as CSV in `portal\`. What used to be manual exports from the portal.
 10. **HTML report**
 

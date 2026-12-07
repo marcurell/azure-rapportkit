@@ -178,7 +178,7 @@ Describe 'Write-ReportSite (page building)' {
         foreach ($t in '2026-10-30-151835', '2026-10-30-162523') { '<html></html>' | Set-Content (Join-Path $mt "TestResults-$t.html") -Encoding utf8 }
 
         $script:TenantId = '00000000-0000-0000-0000-000000000000'; $script:Period = '2026-10'
-        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; Pester = '1'; AzAccounts = '1' }; $script:GvVersion = '6'
+        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; AzAccounts = '1' }; $script:MinPwsh = '7.4.0'; $script:GvVersion = '6'
         $script:HidePersonalData = $false; $script:LatestTools = $false
         $script:Status = [ordered]@{ azqr = @{ State = 'OK'; Note = '' }; Maester = @{ State = 'OK'; Note = '' } }
         $script:RunStart = Get-Date
@@ -327,6 +327,68 @@ Describe 'The Entra page with tests that ended with an error' {
     }
 }
 
+Describe 'The Entra page with a Maester 3 result' {
+    BeforeAll {
+        $script:Warnings.Clear()
+        $script:M3 = Get-Content (Join-Path $PSScriptRoot 'fixtures\maester-3.0.0-result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    It 'shows Investigate and Errors as tiles of their own, and lists both' {
+        [void](Initialize-Language 'en')
+        $h = [System.Web.HttpUtility]::HtmlDecode((Get-EntraPageHtml @{ MaesterPresent = $true; Maester = $script:M3 }))
+        $h | Should -Match '<div class="v">1</div><div class="l">To investigate</div>'
+        $h | Should -Match '<div class="v">3</div><div class="l">Errors</div>'
+        $h | Should -Match 'Tests to investigate \(1\)'
+        $h | Should -Match 'Tests that ended with an error \(3\)'
+        $h | Should -Match '429 \(Too Many Requests\)'      # Maester's message (ReasonDetail) is shown
+    }
+    It 'groups the errors by message and gives the likely cause (messages from a real run)' {
+        [void](Initialize-Language 'en')
+        $h = [System.Web.HttpUtility]::HtmlDecode((Get-EntraPageHtml @{ MaesterPresent = $true; Maester = $script:M3 }))
+        $h | Should -Match 'Maester could not sign in to the service \(for example Microsoft Fabric'
+        $h | Should -Match 'SharedTokenCacheCredential authentication failed'
+        $h | Should -Match 'The service refused the request'
+        $h | Should -Match 'Microsoft Graph limited the requests'
+    }
+    It 'lists the failed tests with their severity, the most severe first' {
+        [void](Initialize-Language 'en')
+        $h = [System.Web.HttpUtility]::HtmlDecode((Get-EntraPageHtml @{ MaesterPresent = $true; Maester = $script:M3 }))
+        $h | Should -Match '<th[^>]*>Severity</th>'
+        $h.IndexOf('ASD.ISM-1403') | Should -BeLessThan $h.IndexOf('CIS.M365.5.1.2.2')    # Critical before Medium, although Medium comes first in the file
+        $h.IndexOf('CIS.M365.5.1.2.2') | Should -BeLessThan $h.IndexOf('CIS.M365.5.1.3.1')  # Medium before Low
+    }
+    It 'shows every failed test, not only the first 40' {
+        [void](Initialize-Language 'en')
+        $many = [pscustomobject]@{ PassedCount = 0; FailedCount = 69; SkippedCount = 0
+            Tests = @(1..69 | ForEach-Object { [pscustomobject]@{ Id = "T.$_"; Name = "T.${_}: test"; Result = 'Failed'; Severity = 'Medium' } }) }
+        $h = Get-EntraPageHtml @{ MaesterPresent = $true; Maester = $many }
+        $h | Should -Match 'T\.69: test'
+    }
+    It 'gives every skip reason in plain words: licence, not connected, Maester 3 reason codes and free text' {
+        [void](Initialize-Language 'en')
+        $h = [System.Web.HttpUtility]::HtmlDecode((Get-EntraPageHtml @{ MaesterPresent = $true; Maester = $script:M3 }))
+        $h | Should -Match 'Licence missing: Entra ID P2'
+        $h | Should -Match 'Not connected: Exchange Online \(the kit signs in to Microsoft Graph only\)'
+        $h | Should -Match 'Not connected: Microsoft Graph'
+        $h | Should -Match 'Nothing in the tenant to check'          # NoInstances
+        $h | Should -Match 'Does not apply to this tenant'           # NotApplicable, no 2.x code
+        $h | Should -Match 'Unable to validate 3rd party solutions'  # Custom: the test's own text
+        # Custom texts that differ only in a closing link per test are one row; Dataverse counts as a service not signed in to.
+        $h | Should -Match 'Not connected: Power Platform Dataverse \(the kit signs in to Microsoft Graph only\)</td><td class="num">2</td>'
+        $h | Should -Not -Match 'maester-config\.json'
+        $h | Should -Match 'The test has been withdrawn by the benchmark it comes from'
+        $h | Should -Not -Match '\[entra\.'                          # no missing texts
+        $h | Should -Not -Match 'reason:'
+    }
+    It 'says how many tests were not run by design, and does not count them as skipped' {
+        [void](Initialize-Language 'sv')
+        $h = [System.Web.HttpUtility]::HtmlDecode((Get-EntraPageHtml @{ MaesterPresent = $true; Maester = $script:M3 }))
+        $h | Should -Match 'Ytterligare 2 tester kördes inte'
+        $h | Should -Match '1 av dem beror på att tenanten saknar en licens \(till exempel Entra ID P1/P2\), 5 på en tjänst som kitet inte loggar in mot'
+        $h | Should -Match 'Tester som inte kunde köras \(10\)'
+        $h | Should -Match 'Att granska'
+    }
+}
+
 Describe 'Dark logo and background' {
     BeforeEach { $script:Warnings.Clear() }
     It 'embeds a separate logo for dark mode' {
@@ -360,7 +422,7 @@ Describe 'Anonymization' {
         "Subscription Id,Resource Group,Location,Resource Type,Resource Name`n11111111-2222-3333-4444-555555555555,rg-hemlig,westeurope,microsoft.web/sites,app-kundnamn-01" | Set-Content (Join-Path $script:Dirs.azqr 'azqr_x.inventory.csv') -Encoding utf8
         "Prenumeration,Manad,Kostnad,Valuta`nKundbolaget Produktion,2026-10,150,SEK" | Set-Content (Join-Path $script:Dirs.portal 'kostnad.csv') -Encoding utf8
         $script:TenantId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; $script:Period = '2026-10'
-        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; Pester = '1'; AzAccounts = '1' }; $script:GvVersion = '6'
+        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; AzAccounts = '1' }; $script:MinPwsh = '7.4.0'; $script:GvVersion = '6'
         $script:HidePersonalData = $false; $script:LatestTools = $false
         $script:Status = [ordered]@{ azqr = @{ State = 'OK'; Note = '' } }
         $script:RunStart = Get-Date
@@ -421,7 +483,7 @@ ARG,APRL,Security,High,Microsoft.Web/sites,Använd HTTPS,r1,11111111-2222-3333-4
         "Subscription Id,Resource Group,Location,Resource Type,Resource Name`
 11111111-2222-3333-4444-555555555555,rg-hemlig,westeurope,microsoft.web/sites,app-kundnamn-01" | Set-Content (Join-Path $script:Dirs.azqr 'azqr_x.inventory.csv') -Encoding utf8
         $script:TenantId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; $script:Period = '2026-10'
-        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; Pester = '1'; AzAccounts = '1' }; $script:GvVersion = '6'
+        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; AzAccounts = '1' }; $script:MinPwsh = '7.4.0'; $script:GvVersion = '6'
         $script:HidePersonalData = $false; $script:LatestTools = $false
         $script:Status = [ordered]@{ azqr = @{ State = 'OK'; Note = '' } }
         $script:RunStart = Get-Date
@@ -511,7 +573,7 @@ Describe 'The Structure page' {
         @([pscustomobject]@{ Prenumeration = '11111111-1111-1111-1111-111111111111'; Resurser = 42 }) | Export-Csv (Join-Path $s 'resurser-per-prenumeration.csv') -NoTypeInformation -Encoding utf8
 
         $script:TenantId = '99999999-8888-7777-6666-555555555555'; $script:Period = '2026-10'
-        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; Pester = '1'; AzAccounts = '1' }; $script:GvVersion = '6'
+        $script:KitVersion = 'test'; $script:Pins = @{ Azqr = '1'; Maester = '1'; AzAccounts = '1' }; $script:MinPwsh = '7.4.0'; $script:GvVersion = '6'
         $script:HidePersonalData = $false; $script:LatestTools = $false
         $script:Status = [ordered]@{}
         $script:RunStart = Get-Date

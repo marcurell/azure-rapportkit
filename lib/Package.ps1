@@ -112,7 +112,7 @@ function Get-AzqrRows([string]$Dir) {
 # Maester: the newest TestResults-*.json (the names sort by time). maester.json is only the collector's own summary, used when Maester
 # left no TestResults file; it can also be left over from an earlier run in the same folder, so it must never win over a TestResults file.
 function Get-MaesterRows([string]$Dir) {
-    $out = @{ Findings = @(); Rules = @(); TenantId = ''; ExecutedAt = '' }
+    $out = @{ Findings = @(); Rules = @(); TenantId = ''; ExecutedAt = ''; CatalogVersion = '' }
     if (-not (Test-Path -LiteralPath $Dir)) { return $out }
     $files = @(Get-ChildItem -LiteralPath $Dir -Filter '*.json' -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*test-results*' })
     $f = $files | Where-Object Name -like 'TestResults-*.json' | Sort-Object Name -Descending | Select-Object -First 1
@@ -121,6 +121,8 @@ function Get-MaesterRows([string]$Dir) {
     $m = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($m.PSObject.Properties.Name -contains 'TenantId') { $out.TenantId = [string]$m.TenantId }
     if ($m.PSObject.Properties.Name -contains 'ExecutedAt') { $out.ExecutedAt = $m.ExecutedAt }
+    # Maester 3: the version of the test catalogue. Two results are comparable test by test only when it is the same.
+    if ($m.PSObject.Properties.Name -contains 'CatalogVersion' -and $m.CatalogVersion) { $out.CatalogVersion = [string]$m.CatalogVersion }
     $status = @{ Passed = 'passed'; Failed = 'open'; Investigate = 'open'; Skipped = 'skipped'; NotRun = 'skipped' }
     $findings = New-Object System.Collections.Generic.List[object]; $rules = New-Object System.Collections.Generic.List[object]
     foreach ($t in @($m.Tests)) {
@@ -133,11 +135,25 @@ function Get-MaesterRows([string]$Dir) {
         $val = { param($n) if ($rdp -contains $n -and $rd.$n) { [string]$rd.$n } else { '' } }
         $sevText = if ($props -contains 'Severity') { $t.Severity } else { '' }
         $st = if ($status.ContainsKey([string]$t.Result)) { $status[[string]$t.Result] } else { 'error' }
-        $detail = ((& $val 'TestResult') + ' ' + (& $val 'SkippedReason')).Trim(); if ($detail.Length -gt 2000) { $detail = $detail.Substring(0, 2000) }
-        $findings.Add([ordered]@{ key = "maester:${rule}:"; source = 'maester'; ruleId = $rule; status = $st; severity = (ConvertTo-SeverityCode $sevText)
-                                  category = $(if ($props -contains 'Block') { ([string]$t.Block).ToLowerInvariant() } else { '' }); title = $title; resourceId = ''; detail = $detail })
-        $rules.Add([ordered]@{ source = 'maester'; ruleId = $rule; title = $title; description = (& $val 'TestDescription'); defaultSeverity = (ConvertTo-SeverityCode $sevText)
-                               tags = $(if ($props -contains 'Tag') { [string]$t.Tag } else { '' }) })
+        $f3 = { param($n) if ($props -contains $n -and $t.$n) { [string]$t.$n } else { '' } }    # Maester 3 (result schema 2.1) fields
+        $detail = ((& $val 'TestResult') + ' ' + (& $val 'SkippedReason')).Trim()
+        # Maester 3: ReasonDetail is the reason in words (for an error, the first line of the message). Put it first unless the
+        # 2.x fields already hold it.
+        $reasonText = & $f3 'ReasonDetail'
+        if ($reasonText -and -not $detail.Contains($reasonText)) { $detail = ($reasonText + ' ' + $detail).Trim() }
+        if ($detail.Length -gt 2000) { $detail = $detail.Substring(0, 2000) }
+        # Category: Maester 3's product key (entra, exchange), else the 2.x Block (Maester/Entra).
+        $category = & $f3 'Product'; if (-not $category -and $props -contains 'Block') { $category = ([string]$t.Block).ToLowerInvariant() }
+        $finding = [ordered]@{ key = "maester:${rule}:"; source = 'maester'; ruleId = $rule; status = $st; severity = (ConvertTo-SeverityCode $sevText)
+                               category = $category; title = $title; resourceId = ''; detail = $detail }
+        if (& $f3 'ReasonCode') { $finding.reasonCode = & $f3 'ReasonCode' }
+        $findings.Add($finding)
+        $ruleRow = [ordered]@{ source = 'maester'; ruleId = $rule; title = $title; description = (& $val 'TestDescription'); defaultSeverity = (ConvertTo-SeverityCode $sevText)
+                               tags = $(if ($props -contains 'Tag') { [string]$t.Tag } else { '' }) }
+        foreach ($pair in @(@('learnUrl', 'HelpUrl'), @('product', 'Product'), @('feature', 'Feature'), @('area', 'Area'), @('suite', 'Suite'))) {
+            $v = & $f3 $pair[1]; if ($v) { $ruleRow[$pair[0]] = $v }
+        }
+        $rules.Add($ruleRow)
     }
     $out.Findings = $findings.ToArray(); $out.Rules = $rules.ToArray()
     $out
@@ -297,6 +313,7 @@ function New-RunPackage {
     if ($summary -and ($summary.PSObject.Properties.Name -contains 'options') -and $summary.options.maxPortalSubscriptions) { $capped = $visible -ge [int]$summary.options.maxPortalSubscriptions }
     $tools = [ordered]@{}
     if ($summary -and ($summary.PSObject.Properties.Name -contains 'tools')) { foreach ($p in $summary.tools.PSObject.Properties) { if ($p.Value) { $tools[$p.Name] = [string]$p.Value } } }
+    if ($mt.CatalogVersion) { $tools['maesterCatalog'] = $mt.CatalogVersion }
     $ver = if ($KitVersion) { $KitVersion } elseif ($summary -and $summary.kitVersion) { [string]$summary.kitVersion } else { '' }
 
     $manifest = [ordered]@{

@@ -199,3 +199,45 @@ Describe 'New-RunPackage without run-summary.json' {
         { New-RunPackage -RunDir (Join-Path $TestDrive 'finns-inte') } | Should -Throw '*not found*'
     }
 }
+
+Describe 'New-RunPackage with a Maester 3 result' {
+    BeforeAll {
+        $script:Run3 = Join-Path $TestDrive 'maester3'
+        New-Run $script:Run3
+        Remove-Item (Join-Path $script:Run3 'maester\test-results\*') -Force
+        Copy-Item (Join-Path $PSScriptRoot 'fixtures\maester-3.0.0-result.json') (Join-Path $script:Run3 'maester\test-results\TestResults-2026-12-04-161441.json')
+        $script:R3 = New-RunPackage -RunDir $script:Run3
+        $script:F3 = @(Read-Lines (Join-Path $script:R3.OutDir 'data\findings.jsonl') | Where-Object source -eq 'maester')
+        $script:Rules3 = @(Read-Lines (Join-Path $script:R3.OutDir 'data\rules.jsonl') | Where-Object source -eq 'maester')
+    }
+    It 'maps the six results of Maester 3 to the statuses of the contract' {
+        ($script:F3 | Where-Object ruleId -eq 'asd.ism-1403').status | Should -Be 'open'       # Failed
+        ($script:F3 | Where-Object ruleId -eq 'asd.ism-1504').status | Should -Be 'passed'     # Passed
+        ($script:F3 | Where-Object ruleId -eq 'asd.ism-1648').status | Should -Be 'open'       # Investigate
+        ($script:F3 | Where-Object ruleId -eq 'asd.ism-1649').status | Should -Be 'error'      # Error
+        ($script:F3 | Where-Object ruleId -eq 'asd.ism-1872').status | Should -Be 'skipped'    # Skipped
+        ($script:F3 | Where-Object ruleId -eq 'ad-cfg-01').status | Should -Be 'skipped'      # NotRun
+        $script:F3.Count | Should -Be 21
+    }
+    It 'keeps the severity, product, reason code and message from Maester 3' {
+        $crit = $script:F3 | Where-Object ruleId -eq 'asd.ism-1403'
+        $crit.severity | Should -Be 'critical'
+        $crit.category | Should -Be 'entra'
+        $err = $script:F3 | Where-Object ruleId -eq 'asd.ism-1649'
+        $err.reasonCode | Should -Be 'TestError'
+        $err.detail | Should -Match '429'
+        ($script:F3 | Where-Object ruleId -eq 'mt.1060').reasonCode | Should -Be 'NoInstances'
+        ($script:F3 | Where-Object ruleId -eq 'asd.ism-1403').PSObject.Properties.Name | Should -Not -Contain 'reasonCode'
+    }
+    It 'puts the link, product, feature, area and suite of each test in rules' {
+        $r = $script:Rules3 | Where-Object ruleId -eq 'asd.ism-1403'
+        $r.learnUrl | Should -Be 'https://maester.dev/docs/tests/ASD.ISM-1403'
+        $r.product | Should -Be 'entra'
+        $r.suite | Should -Be 'ASD'
+        $r.feature | Should -Not -BeNullOrEmpty
+        $r.area | Should -Not -BeNullOrEmpty
+    }
+    It 'records the version of the Maester test catalogue in the manifest' {
+        $script:R3.Manifest.tools.maesterCatalog | Should -Be '3.0.0'
+    }
+}

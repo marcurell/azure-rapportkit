@@ -73,4 +73,35 @@ Describe 'Password encryption of the result package' {
         & (Join-Path $PSScriptRoot '..\Unprotect-Rapportkit.ps1') -Path $enc -Destination $dest -Password $script:Pw
         Get-Content (Join-Path $dest 'rapport.html') -Raw | Should -Match 'hello'
     }
+    It 'Unprotect-Rapportkit.ps1 unpacks paths longer than 260 characters (Governance Visualizer''s policy files), also in Windows PowerShell 5.1' {
+        # Built entry by entry: such a path cannot be created on disk first where long paths are off.
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $long = 'azgovviz/JSON_mg-x_20261203_145021/Assignments/PolicyAssignments/Mg/mg-x (mg-x)/' + ('App Service apps should only be accessible over HTTPS ' * 4) + '(aecc0efc5d8155069900fd8d).json'
+        $zip = Join-Path $script:Dir 'long.zip'
+        $z = [System.IO.Compression.ZipFile]::Open($zip, 'Create')
+        foreach ($n in 'rapport.html', $long) { $w = New-Object System.IO.StreamWriter($z.CreateEntry($n).Open()); $w.Write('hello'); $w.Dispose() }
+        $z.Dispose()
+        $enc = Join-Path $script:Dir 'rapportkit_long.zip.rkenc'
+        Protect-RapportkitFile $zip $enc $script:Pw
+        $dest = Join-Path $script:Dir 'outlong'
+        & (Join-Path $PSScriptRoot '..\Unprotect-Rapportkit.ps1') -Path $enc -Destination $dest -Password $script:Pw
+        $file = Join-Path $dest ($long -replace '/', '\')
+        $file.Length | Should -BeGreaterThan 260
+        Test-Path -LiteralPath $file | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $dest 'rapport.html') | Should -BeTrue
+        Test-Path -LiteralPath "$dest.zip" | Should -BeFalse
+    }
+    It 'Unprotect-Rapportkit.ps1 keeps the decrypted zip when it cannot be unpacked' {
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $zip = Join-Path $script:Dir 'bad.zip'
+        $z = [System.IO.Compression.ZipFile]::Open($zip, 'Create')
+        foreach ($n in 'a', 'a/b.txt') { $w = New-Object System.IO.StreamWriter($z.CreateEntry($n).Open()); $w.Write('x'); $w.Dispose() }   # a is both a file and a folder
+        $z.Dispose()
+        $enc = Join-Path $script:Dir 'rapportkit_bad.zip.rkenc'
+        Protect-RapportkitFile $zip $enc $script:Pw
+        $dest = Join-Path $script:Dir 'outbad'
+        & (Join-Path $PSScriptRoot '..\Unprotect-Rapportkit.ps1') -Path $enc -Destination $dest -Password $script:Pw 6>$null
+        $LASTEXITCODE | Should -Be 1
+        (Get-FileHash "$dest.zip").Hash | Should -Be (Get-FileHash $zip).Hash
+    }
 }
