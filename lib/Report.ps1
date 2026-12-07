@@ -488,6 +488,7 @@ function Get-StateCode([string]$State) {
     if ($State -in 'Hoppad över', 'Skipped') { return 'Skipped' }
     'OK'
 }
+# The step name in the report language (the two step names that are not tool names are translated; tool names stay as they are).
 function Get-StepLabel([string]$Step) {
     if ($Step -in 'Defender och kostnad', 'Defender and cost') { return (T 'step.defender') }
     if ($Step -in 'Struktur', 'Structure') { return (T 'step.structure') }

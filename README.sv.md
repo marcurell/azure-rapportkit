@@ -252,4 +252,5 @@ MIT, se [LICENSE](LICENSE). Verktygen som scriptet hämtar har sina egna license
 - Governance Visualizer körs med `-NoPIMEligibility` (kräver servicekonto) och `-NoALZPolicyVersionChecker` (kräver git och GitHub).
 - Resultatmapparna innehåller konfidentiell information. De ligger utanför repot och ska aldrig checkas in.
 - Defender-rekommendationer hämtas från Azures API, som kan returnera en ofullständig lista. Därför hämtas även Secure Score per kontroll, och scriptet varnar när de inte stämmer överens.
+- Arkitektur: [`docs/architecture.md`](docs/architecture.md) beskriver produkten på hög nivå (på engelska): delar, körflöde, data, säkerhet och viktiga beslut.
 - Utveckling: `tests\` innehåller enhetstester (Pester) och `.github\workflows\ci.yml` kör syntaxkontroll i PowerShell 5.1 och 7, statisk analys, testerna, samt en kontroll varje vecka att de pinnade kontrollsummorna fortfarande stämmer uppströms. Testerna kontrollerar också att alla språkpaket i `lang\` har samma nycklar och platshållare.

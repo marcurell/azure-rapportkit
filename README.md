@@ -254,4 +254,5 @@ MIT, see [LICENSE](LICENSE). The tools that the script fetches have their own li
 - Governance Visualizer is run with `-NoPIMEligibility` (requires a service account) and `-NoALZPolicyVersionChecker` (requires git and GitHub).
 - The result folders contain confidential information. They are outside the repo and must never be checked in.
 - Defender recommendations are fetched from Azure's API, which can return an incomplete list. That is why Secure Score per control is also fetched, and the script warns when they do not match.
+- Architecture: [`docs/architecture.md`](docs/architecture.md) describes the product at a high level: building blocks, run flow, data, security and key decisions.
 - Development: `tests\` contains unit tests (Pester) and `.github\workflows\ci.yml` runs a syntax check in PowerShell 5.1 and 7, static analysis, the tests, and a weekly check that the pinned checksums still match upstream. The tests also check that every language pack in `lang\` has the same keys and placeholders.

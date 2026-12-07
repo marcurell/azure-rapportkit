@@ -45,6 +45,7 @@ $tools = Join-Path $PSScriptRoot 'tools'
 New-Item -ItemType Directory -Force "$tools\installers", "$tools\modules" | Out-Null
 $h = @{ 'User-Agent' = 'azure-rapportkit' }
 
+# The first file in the latest GitHub release of $repo whose name matches $pattern (wildcards).
 function Get-GhAsset($repo, $pattern) {
     $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers $h
     $a = $rel.assets | Where-Object name -like $pattern | Select-Object -First 1

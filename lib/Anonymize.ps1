@@ -30,6 +30,7 @@ function Initialize-Anonymizer {
     }
 }
 
+# The next number for an alias in $Category ("User 1", "User 2", ...). Each category counts on its own.
 function Get-AnonNumber([string]$Category) {
     if (-not $script:Anon.Counters.ContainsKey($Category)) { $script:Anon.Counters[$Category] = 0 }
     $script:Anon.Counters[$Category]++
