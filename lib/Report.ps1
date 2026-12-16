@@ -499,7 +499,9 @@ function Get-StepLabel([string]$Step) {
 function Get-StatusTableHtml {
     if (-not $Status.Count) { return '' }
     $cls = @{ OK = 'ok'; Failed = 'failed'; Partial = 'partial'; Skipped = '' }
-    $rows = $Status.GetEnumerator() | ForEach-Object {
+    # The follow-up (step 9) collects data for a separate follow-up report, not for this one: it is left out here and shows in
+    # the console, the log and run-summary.json.
+    $rows = $Status.GetEnumerator() | Where-Object { $_.Key -ne 'Follow-up' } | ForEach-Object {
         $code = Get-StateCode $_.Value.State
         [pscustomobject]@{ Step = Get-StepLabel $_.Key; Status = (T "state.$code"); StatusCls = $cls[$code]; Note = $_.Value.Note }
     }
@@ -767,6 +769,7 @@ function Get-AboutPageHtml($d, $Theme) {
     $lim = [System.Collections.Generic.List[string]]::new()
     $lim.Add((T 'limit.summary'))
     foreach ($k in $Status.Keys) {
+        if ($k -eq 'Follow-up') { continue }      # see Get-StatusTableHtml
         $s = $Status[$k]
         $label = Get-StepLabel $k
         switch (Get-StateCode $s.State) {

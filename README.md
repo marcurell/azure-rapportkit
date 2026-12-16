@@ -23,10 +23,10 @@ Open PowerShell or PowerShell ISE and paste the block below. It downloads the co
 $dest = Join-Path $env:USERPROFILE 'rapportkit-kit'
 $zip  = Join-Path $env:TEMP 'azure-rapportkit.zip'
 New-Item -ItemType Directory -Force $dest | Out-Null
-Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.6.0.zip' -OutFile $zip
+Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.7.0.zip' -OutFile $zip
 Expand-Archive $zip $dest -Force
 Get-ChildItem $dest -Recurse | Unblock-File
-$script = Join-Path $dest 'azure-rapportkit-1.6.0\Run-Rapportkit.ps1'
+$script = Join-Path $dest 'azure-rapportkit-1.7.0\Run-Rapportkit.ps1'
 $arg = '-NoExit -ExecutionPolicy Bypass -File "' + $script + '"'
 Start-Process powershell -ArgumentList $arg
 ```
@@ -78,6 +78,8 @@ Everything ends up in `<result folder>\<year-month>\`:
 | `azgovviz\`, `azqr\`, `maester\` | The tools' own reports |
 | `portal\` | Defender and cost data as CSV (including Secure Score per control) |
 | `struktur\` | Management groups, virtual networks, peerings and network nodes as CSV |
+| `followup\` | Data for the monthly follow-up as CSV (not part of the report): customer subscriptions, alert rules, privileged roles, PIM activations, changes, backup and policy compliance, plus `followup.json` (period, configuration and state per source) |
+| `package\` | The run package (`manifest.json` and `data\*.jsonl`) that comparing runs builds on. Not written in an anonymized run |
 | `rapportkit.log` | Clean log with timestamp and level |
 | `rapportkit-console.log` | The whole console output including the tools' text (troubleshooting; not included in the zip) |
 | `run-summary.json` | Machine-readable summary: versions, time per step, status, warnings, exit code. `-ReportOnly` keeps the original run's summary and adds the rebuild under `reportRebuilds` |
@@ -95,6 +97,45 @@ Outside the folder: `rapportkit_<tenant>_<year-month>.zip.rkenc` with a `.sha256
 The script checks the `.sha256` file if it is next to the package, asks for the password and unpacks in a folder next to the file. A wrong password or a modified file gives a clear error. When the package has paths longer than 260 characters (Governance Visualizer names its files after the policies), Windows PowerShell 5.1 unpacks with `tar.exe`, which comes with Windows. If the unpacking still fails, the decrypted zip is kept next to the destination folder. The format is our own, but built only on standard .NET functions: PBKDF2-HMAC-SHA256 (600,000 iterations) for the keys, AES-256-CBC and HMAC-SHA256 (encrypt-then-MAC). It has not been reviewed by a third party: choose a long password.
 
 **Sign-out:** the script signs out of the sessions (Azure CLI, Azure PowerShell, Microsoft Graph) that it created itself when it is done. A sign-in that existed before is not touched. Turn off with `-KeepLogin`.
+
+## Monthly follow-up
+
+Step 9 also collects data for a monthly follow-up, per subscription. The data is **not part of the report**: it is saved in `followup\` and in the run package in `package\`, as input for a separate follow-up report. Everything is read-only and needs only Reader:
+
+| Metric | Source |
+|---|---|
+| Customer subscriptions | Resource Graph: tags and the management groups above each subscription, as the configuration file says |
+| Alert rules and action groups | Resource Graph. A rule counts for the subscription it lives in and for the subscriptions it monitors |
+| Privileged role assignments (Owner, Contributor, User Access Administrator, Role Based Access Control Administrator): permanent, time-bound, eligible and activated | Azure Resource Manager (the PIM interfaces for Azure roles). A tenant without PIM has only permanent assignments; if the interfaces cannot be read for another reason, the ordinary list is used and everything counts as permanent |
+| PIM activations of Azure roles, with justification | Azure Resource Manager |
+| Changes: successful write and delete operations, split into manual (users), the pipeline's and other applications' | The activity log |
+| Backup: protected items, the status of the latest backup, virtual machines without backup, backup and restore jobs | Resource Graph |
+| Policy compliance in per cent | Policy Insights |
+
+Changes, PIM activations and backup jobs are fetched from **the first day of the previous month** up to the run, so that last month is always complete (the activity log keeps 90 days). The state per source is in `followup\followup.json` and `run-summary.json`; a source that could not be read gives no metrics in the run package, never a zero.
+
+### Configuration file
+
+Copy `rapportkit.config.example.json` to `rapportkit.config.json` next to the script (or pass `-ConfigFile <path>`) and fill it in:
+
+```json
+{
+  "customerSubscriptions": {
+    "managementGroups": ["mg-customers"],
+    "tag": { "name": "customer", "value": "*" },
+    "subscriptionIds": []
+  },
+  "breakGlassAccounts": ["breakglass1@contoso.onmicrosoft.com"],
+  "pipelineIdentities": ["<object ID or application ID>"]
+}
+```
+
+- **`customerSubscriptions`**: a subscription is a customer subscription if it is under one of the management groups (ID or display name), has the tag (`"*"` = any value; the value is shown as the customer's name) or is among the IDs. The customer marking goes into the run package (`scopes`).
+- **`breakGlassAccounts`**: emergency accounts (object ID, sign-in name or display name). Their privileged assignments are listed but not counted.
+- **`pipelineIdentities`**: the pipeline's identities (object ID, application ID or sign-in name). Their changes do not count as manual.
+- **`lookbackDays`** (optional): days back instead of the first day of the previous month, at most 89.
+
+Every key is optional. Without the file everything is collected for every subscription, but none is marked as a customer subscription. The file is read in step 1, so a mistake in it shows before the long run starts (as a warning in the console and the log). `rapportkit.config.json` is in `.gitignore` because it names accounts in a real environment.
 
 ## Look (branding)
 
@@ -136,7 +177,7 @@ The account that signs in needs:
 
 | Role | Scope | Needed for |
 |---|---|---|
-| Reader | Tenant Root Group | Governance Visualizer, azqr |
+| Reader | Tenant Root Group | Governance Visualizer, azqr, the follow-up (alerts, roles, PIM, activity log, backup, policy compliance) |
 | Security Reader | Tenant Root Group | Defender recommendations and Secure Score |
 | Cost Management Reader | Tenant Root Group | Cost for the last 12 months |
 | Global Reader | Microsoft Entra ID | Maester |
@@ -159,7 +200,7 @@ If the account only has access to one subscription Governance Visualizer fails t
 6. **Governance Visualizer**
 7. **azqr**
 8. **Maester** 3: the tests ship in the module (no test folder is fetched and Pester is not needed). The run has a configuration of its own, so a `maester-config.json` on the computer does not change it.
-9. **Defender, cost and structure**: also fetches the management group tree and the network (virtual networks, peerings, firewalls and gateways) via Azure Resource Graph, read-only, for the Structure report page. Defender and cost: automatically fetches Defender plans, Secure Score (also per control), Defender recommendations and cost per month for the last 12 months, via Azure Resource Manager (read-only). Saved as CSV in `portal\`. What used to be manual exports from the portal.
+9. **Defender, cost and structure**: also fetches the management group tree and the network (virtual networks, peerings, firewalls and gateways) via Azure Resource Graph, read-only, for the Structure report page. Defender and cost: automatically fetches Defender plans, Secure Score (also per control), Defender recommendations and cost per month for the last 12 months, via Azure Resource Manager (read-only). Saved as CSV in `portal\`. What used to be manual exports from the portal. Then the **follow-up** (see Monthly follow-up above), saved in `followup\`.
 10. **HTML report**
 
 ## Switches
@@ -176,6 +217,8 @@ If the account only has access to one subscription Governance Visualizer fails t
 | `-ReportLanguage <code>` | Language of the report text (`en`, `sv`); default: `language` in `branding\theme.json`, else `en` |
 | `-Yes` | Answer yes to all "continue anyway?" questions (for automated runs) |
 | `-MaxPortalSubscriptions <n>` | At most this many active subscriptions are queried for Defender and cost data (default 25) |
+| `-ConfigFile <path>` | Configuration file for the follow-up (default: `rapportkit.config.json` next to the script, if it exists) |
+| `-SkipFollowUp` | Skip the follow-up in step 9 |
 | `-OutputRoot <folder>` | Result folder. If it is not given the script asks |
 | `-Period <name>` | Name of the subfolder for the run (default: the current month, `yyyy-MM`) |
 | `-Anonymize` | Anonymized run: only an anonymized report is kept (in `<year-month>-anonym\` and a zip); the plain report, the tools' own reports and the logs are deleted. Without the switch the script asks at the start |

@@ -12,3 +12,6 @@ test-results/
 # Local backups
 *.bak*
 
+
+# The follow-up configuration names accounts and identities of a real environment
+rapportkit.config.json

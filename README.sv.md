@@ -23,10 +23,10 @@ Scriptet **skriver inget i Azure-resurser eller i Entra-konfigurationen**. Det g
 $dest = Join-Path $env:USERPROFILE 'rapportkit-kit'
 $zip  = Join-Path $env:TEMP 'azure-rapportkit.zip'
 New-Item -ItemType Directory -Force $dest | Out-Null
-Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.6.0.zip' -OutFile $zip
+Invoke-WebRequest 'https://github.com/marcurell/azure-rapportkit/archive/refs/tags/v1.7.0.zip' -OutFile $zip
 Expand-Archive $zip $dest -Force
 Get-ChildItem $dest -Recurse | Unblock-File
-$script = Join-Path $dest 'azure-rapportkit-1.6.0\Run-Rapportkit.ps1'
+$script = Join-Path $dest 'azure-rapportkit-1.7.0\Run-Rapportkit.ps1'
 $arg = '-NoExit -ExecutionPolicy Bypass -File "' + $script + '"'
 Start-Process powershell -ArgumentList $arg
 ```
@@ -78,6 +78,8 @@ Allt hamnar i `<resultatmapp>\<år-månad>\`:
 | `azgovviz\`, `azqr\`, `maester\` | Verktygens egna rapporter |
 | `portal\` | Defender- och kostnadsdata som CSV (inklusive Secure Score per kontroll) |
 | `struktur\` | Managementgrupper, virtuella nät, peerings och nätverksnoder som CSV |
+| `followup\` | Data för den månadsvisa uppföljningen som CSV (ingår inte i rapporten): kundprenumerationer, larmregler, privilegierade roller, PIM-aktiveringar, ändringar, backup och policyefterlevnad, plus `followup.json` (period, konfiguration och status per källa) |
+| `package\` | Körpaketet (`manifest.json` och `data\*.jsonl`) som jämförelsen mellan körningar bygger på. Skrivs inte i en anonymiserad körning |
 | `rapportkit.log` | Rensad logg med tidsstämpel och nivå |
 | `rapportkit-console.log` | Hela konsolutskriften inklusive verktygens text (felsökning; tas inte med i zippen) |
 | `run-summary.json` | Maskinläsbar sammanfattning: versioner, tid per steg, status, varningar, slutkod. `-ReportOnly` behåller den ursprungliga körningens sammanfattning och lägger till ombyggnaden under `reportRebuilds` |
@@ -93,6 +95,45 @@ Utanför mappen: `rapportkit_<tenant>_<år-månad>.zip.rkenc` med en `.sha256`-f
 Scriptet kontrollerar `.sha256`-filen om den ligger bredvid, frågar efter lösenordet och packar upp i en mapp bredvid filen. Fel lösenord eller en ändrad fil ger ett tydligt fel. Har paketet sökvägar längre än 260 tecken (Governance Visualizer döper sina filer efter policyerna) packar Windows PowerShell 5.1 upp med `tar.exe`, som följer med Windows. Går uppackningen ändå inte sparas den dekrypterade zippen bredvid målmappen. Formatet är ett eget, men bygger bara på standardfunktioner i .NET: PBKDF2-HMAC-SHA256 (600 000 varv) för nycklarna, AES-256-CBC och HMAC-SHA256 (encrypt-then-MAC). Det är inte granskat av tredje part: välj ett långt lösenord.
 
 **Utloggning:** scriptet loggar ut de sessioner (Azure CLI, Azure PowerShell, Microsoft Graph) som det själv skapade när det är klart. En inloggning som fanns innan rörs inte. Stäng av med `-KeepLogin`.
+
+## Månadsvis uppföljning
+
+Steg 9 samlar också in data för en månadsvis uppföljning, per prenumeration. Datan **ingår inte i rapporten**: den sparas i `followup\` och i körpaketet i `package\`, som underlag för en separat uppföljningsrapport. Allt är läsning och kräver bara Reader:
+
+| Mätvärde | Källa |
+|---|---|
+| Kundprenumerationer | Resource Graph: taggar och management groups ovanför varje prenumeration, enligt konfigurationsfilen |
+| Larmregler och åtgärdsgrupper | Resource Graph. En regel räknas för prenumerationen den ligger i och för de prenumerationer den övervakar |
+| Privilegierade rolltilldelningar (Owner, Contributor, User Access Administrator, Role Based Access Control Administrator): permanenta, tidsbegränsade, berättigade och aktiverade | Azure Resource Manager (PIM-gränssnitten för Azure-roller). En tenant utan PIM har bara permanenta tilldelningar; går gränssnitten inte att läsa av annat skäl används den vanliga listan, och då räknas allt som permanent |
+| PIM-aktiveringar av Azure-roller, med motivering | Azure Resource Manager |
+| Ändringar: lyckade skriv- och raderingsoperationer, uppdelade på manuella (användare), pipelinens och andra applikationers | Aktivitetsloggen |
+| Backup: skyddade objekt, senaste backupens status, virtuella maskiner utan backup, backup- och återställningsjobb | Resource Graph |
+| Policyefterlevnad i procent | Policy Insights |
+
+Ändringar, PIM-aktiveringar och backupjobb hämtas från **första dagen i föregående månad** fram till körningen, så att förra månaden alltid är komplett (aktivitetsloggen sparas i 90 dagar). Status per källa finns i `followup\followup.json` och `run-summary.json`; en källa som inte gick att läsa ger inga mätvärden i körpaketet, aldrig en nolla.
+
+### Konfigurationsfil
+
+Kopiera `rapportkit.config.example.json` till `rapportkit.config.json` bredvid scriptet (eller ange `-ConfigFile <sökväg>`) och fyll i:
+
+```json
+{
+  "customerSubscriptions": {
+    "managementGroups": ["mg-customers"],
+    "tag": { "name": "customer", "value": "*" },
+    "subscriptionIds": []
+  },
+  "breakGlassAccounts": ["breakglass1@contoso.onmicrosoft.com"],
+  "pipelineIdentities": ["<objekt-ID eller applikations-ID>"]
+}
+```
+
+- **`customerSubscriptions`**: en prenumeration är en kundprenumeration om den ligger under någon av management groups (ID eller visningsnamn), har taggen (`"*"` = vilket värde som helst; värdet visas som kundens namn) eller finns bland ID:na. Kundmarkeringen följer med i körpaketet (`scopes`).
+- **`breakGlassAccounts`**: nödkonton (objekt-ID, inloggningsnamn eller visningsnamn). Deras privilegierade tilldelningar visas men räknas inte.
+- **`pipelineIdentities`**: pipelinens identiteter (objekt-ID, applikations-ID eller inloggningsnamn). Deras ändringar räknas inte som manuella.
+- **`lookbackDays`** (valfri): antal dagar bakåt istället för första dagen i föregående månad, högst 89.
+
+Alla nycklar är valfria. Utan filen samlas allt in för alla prenumerationer, men ingen markeras som kundprenumeration. Filen läses i steg 1, så ett fel i den syns innan den långa körningen börjar (som varning i konsolen och loggen). `rapportkit.config.json` ligger i `.gitignore` eftersom den namnger konton i en riktig miljö.
 
 ## Utseende (branding)
 
@@ -134,7 +175,7 @@ Kontot som loggar in behöver:
 
 | Roll | Scope | Behövs för |
 |---|---|---|
-| Reader | Tenant Root Group | Governance Visualizer, azqr |
+| Reader | Tenant Root Group | Governance Visualizer, azqr, uppföljningen (larm, roller, PIM, aktivitetslogg, backup, policyefterlevnad) |
 | Security Reader | Tenant Root Group | Defender-rekommendationer och Secure Score |
 | Cost Management Reader | Tenant Root Group | Kostnad de senaste 12 månaderna |
 | Global Reader | Microsoft Entra ID | Maester |
@@ -157,7 +198,7 @@ Har kontot bara åtkomst till en subscription faller Governance Visualizer på b
 6. **Governance Visualizer**
 7. **azqr**
 8. **Maester** 3: testerna följer med modulen (ingen testmapp hämtas och Pester behövs inte). Körningen har en egen konfiguration, så en `maester-config.json` på datorn ändrar den inte.
-9. **Defender, kostnad och struktur**: hämtar även managementgruppsträdet och nätverket (virtuella nät, peerings, brandväggar och gateways) via Azure Resource Graph, read-only, till rapportsidan Struktur. Defender och kostnad: hämtar automatiskt Defender-planer, Secure Score (även per kontroll), Defender-rekommendationer och kostnad per månad för de senaste 12 månaderna, via Azure Resource Manager (read-only). Sparas som CSV i `portal\`. Det som tidigare var manuella exporter från portalen.
+9. **Defender, kostnad och struktur**: hämtar även managementgruppsträdet och nätverket (virtuella nät, peerings, brandväggar och gateways) via Azure Resource Graph, read-only, till rapportsidan Struktur. Defender och kostnad: hämtar automatiskt Defender-planer, Secure Score (även per kontroll), Defender-rekommendationer och kostnad per månad för de senaste 12 månaderna, via Azure Resource Manager (read-only). Sparas som CSV i `portal\`. Det som tidigare var manuella exporter från portalen. Därefter **uppföljningen** (se Månadsvis uppföljning ovan), som sparas i `followup\`.
 10. **HTML-rapport**
 
 ## Flaggor
@@ -174,6 +215,8 @@ Har kontot bara åtkomst till en subscription faller Governance Visualizer på b
 | `-ReportLanguage <kod>` | Språk för rapportens text (`sv`, `en`); standard: `language` i `branding\theme.json`, annars `en` |
 | `-Yes` | Svara ja på alla "fortsätta ändå?"-frågor (för automatiska körningar) |
 | `-MaxPortalSubscriptions <n>` | Högst så många aktiva prenumerationer hämtas Defender- och kostnadsdata för (standard 25) |
+| `-ConfigFile <sökväg>` | Konfigurationsfil för uppföljningen (standard: `rapportkit.config.json` bredvid scriptet, om den finns) |
+| `-SkipFollowUp` | Hoppa över uppföljningen i steg 9 |
 | `-OutputRoot <mapp>` | Resultatmapp. Anges den inte frågar scriptet |
 | `-Period <namn>` | Namn på undermappen för körningen (standard: innevarande månad, `yyyy-MM`) |
 | `-Anonymize` | Anonymiserad körning: bara en anonymiserad rapport sparas (i `<år-månad>-anonym\` och en zip); den vanliga rapporten, verktygens egna rapporter och loggarna raderas. Utan flaggan frågar scriptet i början |

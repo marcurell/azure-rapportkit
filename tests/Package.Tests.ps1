@@ -241,3 +241,54 @@ Describe 'New-RunPackage with a Maester 3 result' {
         $script:R3.Manifest.tools.maesterCatalog | Should -Be '3.0.0'
     }
 }
+
+Describe 'New-RunPackage with follow-up data (1.7.0)' {
+    BeforeAll {
+        $script:Run = Join-Path $TestDrive 'fu-run'
+        New-Run $script:Run
+        $f = Join-Path $script:Run 'followup'; New-Item -ItemType Directory $f | Out-Null
+        $sid = '63621c47-1b51-4ac6-b577-9018793b8382'; $other = '99999999-9999-9999-9999-999999999999'
+        $sources = [ordered]@{ customerSubscriptions = @{ state = 'OK' }; alerts = @{ state = 'OK' }; privilegedRoles = @{ state = 'OK' }; pimActivations = @{ state = 'OK' }; changes = @{ state = 'Partial' }; backup = @{ state = 'OK' }; policyCompliance = @{ state = 'Failed' } }
+        @{ window = @{ from = '2026-09-01T00:00:00Z'; to = '2026-10-30T15:00:00Z' }; config = @{ present = $true; customerRule = $true }; sources = $sources } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $f 'followup.json') -Encoding utf8
+        "SubscriptionId,Name,Customer,MatchedBy,Label`n$sid,Sub,True,tag,Acme`n$other,Hub,False,," | Set-Content (Join-Path $f 'customer-subscriptions.csv') -Encoding utf8
+        "SubscriptionId,Kind,Name,ResourceGroup,Enabled,ScopeSubscriptions`n$other,MetricAlert,cpu,rg,True,$sid`n$other,ActionGroup,ops,rg,True," | Set-Content (Join-Path $f 'alerts.csv') -Encoding utf8
+        "SubscriptionId,Id,Scope,ScopeType,Role,PrincipalId,PrincipalName,PrincipalType,Assignment,EndDateTime,MemberType,BreakGlass`n$sid,/X/RA1,/subscriptions/$sid,subscription,Owner,p1,Anna,User,Permanent,,Direct,False`n$sid,/x/ra2,/subscriptions/$sid,subscription,Owner,p9,BG,User,Permanent,,Direct,True`n$sid,/x/ra3,/subscriptions/$sid,subscription,Contributor,p2,Bo,User,Eligible,,Direct,False" | Set-Content (Join-Path $f 'privileged-roles.csv') -Encoding utf8
+        "SubscriptionId,Time,Caller,CallerType,Class,Operation,ResourceId,ResourceGroup,CorrelationId`n$sid,2026-10-02T10:00:00Z,anna@x,User,Manual,a/write,/r,rg,c`n$sid,2026-10-02T11:00:00Z,app,App,Pipeline,a/write,/r,rg,c" | Set-Content (Join-Path $f 'changes.csv') -Encoding utf8
+        $script:R = New-RunPackage -RunDir $script:Run
+        $script:Data = Join-Path $script:R.OutDir 'data'
+        $script:Metrics = Read-Lines (Join-Path $script:Data 'metrics.jsonl')
+        $script:Sid = $sid; $script:Other = $other
+    }
+    It 'marks the customer subscription in the scopes' {
+        $sc = Read-Lines (Join-Path $script:Data 'scopes.jsonl') | Where-Object id -eq $script:Sid
+        $sc.customer | Should -BeTrue
+        $sc.customerLabel | Should -Be 'Acme'
+    }
+    It 'writes the privileged role assignments with lower-case IDs' {
+        $a = Read-Lines (Join-Path $script:Data 'assignments.jsonl')
+        $a.Count | Should -Be 3
+        ($a | Where-Object principalId -eq 'p1').id | Should -Be '/x/ra1'
+        ($a | Where-Object principalId -eq 'p1').assignment | Should -Be 'permanent'
+        ($a | Where-Object principalId -eq 'p9').breakGlass | Should -BeTrue
+    }
+    It 'writes metrics per subscription, without emergency accounts, and none for a source that was not measured' {
+        $get = { param($n, $s) ($script:Metrics | Where-Object { $_.name -eq $n -and $_.scopeId -eq $s }).value }
+        & $get 'alerts.rules' $script:Sid | Should -Be 1           # a rule in the hub that monitors the customer subscription
+        & $get 'alerts.actionGroups' $script:Other | Should -Be 1
+        & $get 'roles.privileged.permanent' $script:Sid | Should -Be 1
+        & $get 'roles.privileged.eligible' $script:Sid | Should -Be 1
+        & $get 'changes.manual' $script:Sid | Should -Be 1
+        & $get 'changes.pipeline' $script:Sid | Should -Be 1
+        & $get 'pim.activations' $script:Sid | Should -Be 0
+        @($script:Metrics | Where-Object name -like 'policy.*').Count | Should -Be 0
+    }
+    It 'puts the period, the coverage and the follow-up sources in the manifest' {
+        $m = $script:R.Manifest
+        $m.window.from | Should -Be '2026-09-01T00:00:00Z'
+        $m.coverage.customerSubscriptions | Should -Be 1
+        $m.coverage.subscriptionsVisible | Should -Be 2
+        $m.sources.changes.state | Should -Be 'OK'
+        $m.sources.policyCompliance.state | Should -Be 'Skipped'
+        $script:R.Counts.assignments | Should -Be 3
+    }
+}

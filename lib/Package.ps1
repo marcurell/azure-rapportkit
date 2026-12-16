@@ -219,6 +219,66 @@ function Get-StructureRows([string]$Dir) {
     $out
 }
 
+# Follow-up (followup\, 1.7.0): customer marking per subscription, privileged role assignments, and metrics per subscription.
+# A source that was not measured (followup.json) gives no metrics, so that "not measured" never reads as zero.
+function Get-FollowUpRows([string]$Dir) {
+    $out = @{ Customers = @{}; Assignments = @(); Metrics = @(); Measured = @{}; Window = $null; Present = $false }
+    $metaFile = Join-Path $Dir 'followup.json'
+    if (-not (Test-Path -LiteralPath $metaFile)) { return $out }
+    $meta = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $out.Present = $true
+    $out.Window = $meta.window
+    if ($meta.sources) { foreach ($p in $meta.sources.PSObject.Properties) { $out.Measured[$p.Name] = [string]$p.Value.state -in 'OK', 'Partial' } }
+    $subs = @(Read-PackageCsv (Join-Path $Dir 'customer-subscriptions.csv'))
+    foreach ($r in $subs) { $out.Customers[([string]$r.SubscriptionId).ToLowerInvariant()] = @{ customer = ([string]$r.Customer -eq 'True'); label = [string]$r.Label; matchedBy = [string]$r.MatchedBy } }
+    $roles = @(Read-PackageCsv (Join-Path $Dir 'privileged-roles.csv'))
+    $out.Assignments = @($roles | ForEach-Object {
+        [ordered]@{ kind = 'role'; id = ([string]$_.Id).ToLowerInvariant(); subscriptionId = ([string]$_.SubscriptionId).ToLowerInvariant(); scope = ([string]$_.Scope).ToLowerInvariant(); scopeType = [string]$_.ScopeType
+                    role = [string]$_.Role; principalId = ([string]$_.PrincipalId).ToLowerInvariant(); principalType = [string]$_.PrincipalType; principalName = [string]$_.PrincipalName
+                    assignment = ([string]$_.Assignment).Substring(0, 1).ToLowerInvariant() + ([string]$_.Assignment).Substring(1); endDateTime = [string]$_.EndDateTime; breakGlass = ([string]$_.BreakGlass -eq 'True') }
+    })
+    $alerts = @(Read-PackageCsv (Join-Path $Dir 'alerts.csv'))
+    $pim = @(Read-PackageCsv (Join-Path $Dir 'pim-activations.csv'))
+    $changes = @(Read-PackageCsv (Join-Path $Dir 'changes.csv'))
+    $backup = @(Read-PackageCsv (Join-Path $Dir 'backup-items.csv'))
+    $jobs = @(Read-PackageCsv (Join-Path $Dir 'backup-jobs.csv'))
+    $policy = @{}
+    foreach ($r in Read-PackageCsv (Join-Path $Dir 'policy-compliance.csv')) { $policy[([string]$r.SubscriptionId).ToLowerInvariant()] = $r }
+    $metrics = New-Object System.Collections.Generic.List[object]
+    $add = { param($name, $sid, $value, $unit) $metrics.Add([ordered]@{ name = $name; scopeId = $sid; value = $value; unit = $unit }) }
+    foreach ($sid in $out.Customers.Keys) {
+        if ($out.Measured['alerts']) {
+            $rules = @($alerts | Where-Object { $_.Kind -ne 'ActionGroup' -and [string]$_.Enabled -eq 'True' -and (([string]$_.SubscriptionId) -eq $sid -or (([string]$_.ScopeSubscriptions) -split ';') -contains $sid) } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            & $add 'alerts.rules' $sid $rules.Count 'rules'
+            & $add 'alerts.actionGroups' $sid @($alerts | Where-Object { $_.Kind -eq 'ActionGroup' -and ([string]$_.SubscriptionId) -eq $sid }).Count 'groups'
+        }
+        if ($out.Measured['privilegedRoles']) {
+            foreach ($a in 'Permanent', 'TimeBound', 'Eligible', 'Activated') {
+                $n = @($roles | Where-Object { ([string]$_.SubscriptionId) -eq $sid -and $_.Assignment -eq $a -and [string]$_.BreakGlass -ne 'True' }).Count
+                & $add ('roles.privileged.' + $a.Substring(0, 1).ToLowerInvariant() + $a.Substring(1)) $sid $n 'assignments'
+            }
+        }
+        if ($out.Measured['pimActivations']) { & $add 'pim.activations' $sid @($pim | Where-Object { ([string]$_.Scope).ToLowerInvariant().StartsWith("/subscriptions/$sid") }).Count 'activations' }
+        if ($out.Measured['changes']) {
+            foreach ($c in 'Manual', 'Pipeline', 'Automated') { & $add ('changes.' + $c.ToLowerInvariant()) $sid @($changes | Where-Object { ([string]$_.SubscriptionId) -eq $sid -and $_.Class -eq $c }).Count 'operations' }
+        }
+        if ($out.Measured['backup']) {
+            $b = @($backup | Where-Object { ([string]$_.SubscriptionId) -eq $sid })
+            & $add 'backup.protectedItems' $sid @($b | Where-Object Kind -eq 'Protected').Count 'items'
+            & $add 'backup.failedLastBackup' $sid @($b | Where-Object { $_.Kind -eq 'Protected' -and ([string]$_.LastBackupStatus) -match 'Fail|Error' }).Count 'items'
+            & $add 'backup.vmsUnprotected' $sid @($b | Where-Object Kind -eq 'UnprotectedVm').Count 'vms'
+            & $add 'backup.restoreJobs' $sid ([int](@($jobs | Where-Object { ([string]$_.SubscriptionId) -eq $sid -and $_.Operation -match 'Restore' } | ForEach-Object { [int]$_.Count }) | Measure-Object -Sum).Sum) 'jobs'
+        }
+        if ($out.Measured['policyCompliance'] -and $policy.ContainsKey($sid)) {
+            $r = $policy[$sid]
+            if ([string]$r.CompliancePercent -ne '') { & $add 'policy.compliancePercent' $sid (ConvertTo-InvariantNumber $r.CompliancePercent) 'percent' }
+            & $add 'policy.nonCompliantResources' $sid ([int]$r.NonCompliantResources) 'resources'
+        }
+    }
+    $out.Metrics = $metrics.ToArray()
+    $out
+}
+
 # Subscription name -> id, for runs written before the Defender and cost files carried the id (1.4.1). AzGovViz first, then azqr.
 function Get-SubscriptionIdMap([string]$RunDir) {
     $map = @{}
@@ -277,6 +337,16 @@ function New-RunPackage {
     $mt = Get-MaesterRows (Join-Path $RunDir 'maester')
     $po = Get-PortalRows (Join-Path $RunDir 'portal') $subIds $runMonth
     $st = Get-StructureRows (Join-Path $RunDir 'struktur')
+    $fu = Get-FollowUpRows (Join-Path $RunDir 'followup')
+    # Customer marking on the subscriptions (from the configuration file, see lib\FollowUp.ps1).
+    if ($fu.Present) {
+        foreach ($sc in $st.Scopes) {
+            if ($sc.type -ne 'subscription') { continue }
+            $c = $fu.Customers[$sc.id]
+            $sc['customer'] = [bool]($c -and $c.customer)
+            if ($c -and $c.label) { $sc['customerLabel'] = $c.label }
+        }
+    }
 
     if (-not $TenantId) { $TenantId = if ($summary -and $summary.tenantId) { [string]$summary.tenantId } else { $mt.TenantId } }
     if (-not $started -and $mt.ExecutedAt) { $started = ConvertTo-UtcText $mt.ExecutedAt }
@@ -296,12 +366,14 @@ function New-RunPackage {
     $counts.scopes = & $write 'scopes.jsonl' $st.Scopes
     $counts.networks = & $write 'networks.jsonl' $st.Networks
     $counts.peerings = & $write 'peerings.jsonl' $st.Peerings
-    $counts.metrics = & $write 'metrics.jsonl' $po.Metrics
+    $counts.metrics = & $write 'metrics.jsonl' (@($po.Metrics) + @($fu.Metrics))
+    $counts.assignments = & $write 'assignments.jsonl' $fu.Assignments
     $counts.defenderPlans = & $write 'defender-plans.jsonl' $po.Plans
 
     $present = [ordered]@{ azqr = [bool]$az.Findings.Count; maester = [bool]$mt.Findings.Count; structure = [bool]$st.Scopes.Count
                            plans = [bool]$po.Plans.Count; secureScore = [bool]($po.Metrics | Where-Object name -eq 'secureScore.percent'); secureScoreControls = [bool]($po.Metrics | Where-Object name -eq 'secureScore.control.unhealthy')
                            recommendations = [bool]$po.Findings.Count; cost = [bool]($po.Metrics | Where-Object name -eq 'cost.month') }
+    if ($fu.Present) { foreach ($k in $fu.Measured.Keys) { $present[$k] = $fu.Measured[$k] } }
     $sources = Get-PackageSourceStates $summary $present
     $rowsBySource = @{ azqr = $az.Findings.Count; maester = $mt.Findings.Count; structure = $st.Scopes.Count; plans = $po.Plans.Count; recommendations = $po.Findings.Count
                        secureScore = @($po.Metrics | Where-Object name -eq 'secureScore.percent').Count; secureScoreControls = @($po.Metrics | Where-Object name -eq 'secureScore.control.unhealthy').Count
@@ -325,7 +397,9 @@ function New-RunPackage {
         period      = $period
         collector   = [ordered]@{ name = 'azure-rapportkit'; version = $ver }
         tools       = $tools
-        coverage    = [ordered]@{ subscriptionsCollected = $visible; capped = $capped }
+        coverage    = [ordered]@{ subscriptionsVisible = $(if ($fu.Present) { $fu.Customers.Count } else { $null }); subscriptionsCollected = $visible; capped = $capped
+                          customerSubscriptions = $(if ($fu.Present) { @($fu.Customers.Values | Where-Object { $_.customer }).Count } else { $null }) }
+        window      = $(if ($fu.Window) { [ordered]@{ from = (ConvertTo-UtcText $fu.Window.from); to = (ConvertTo-UtcText $fu.Window.to) } } else { $null })
         sources     = $sources
         files       = $files
         anonymized  = $false

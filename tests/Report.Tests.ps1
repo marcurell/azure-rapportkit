@@ -739,3 +739,25 @@ Describe 'The report in English' {
         $script:ReportLanguage = 'en'
     }
 }
+
+Describe 'The follow-up is not part of the report (1.7.0)' {
+    BeforeAll {
+        $script:RunDir = Join-Path $TestDrive 'fu'
+        $script:Dirs = @{}
+        foreach ($n in 'azqr', 'azgovviz', 'maester', 'portal', 'struktur', 'followup') { $script:Dirs[$n] = Join-Path $script:RunDir $n; New-Item -ItemType Directory -Force $script:Dirs[$n] | Out-Null }
+        '{ "window": { "from": "2026-12-01T00:00:00Z" } }' | Set-Content (Join-Path $script:Dirs.followup 'followup.json') -Encoding utf8
+        "SubscriptionId,Name,Customer`n11111111-1111-1111-1111-111111111111,kund-acme,True" | Set-Content (Join-Path $script:Dirs.followup 'customer-subscriptions.csv') -Encoding utf8
+        $script:Status = [ordered]@{ azqr = @{ State = 'OK'; Note = '' }; 'Follow-up' = @{ State = 'Partial'; Note = 'changes: 1 of 1 subscriptions failed.' } }
+        $script:Warnings.Clear()
+        Write-ReportSite | Out-Null
+    }
+    It 'writes no follow-up page and does not mention the follow-up step, even when it was partial' {
+        Test-Path (Join-Path $script:RunDir 'rapport-uppfoljning.html') | Should -BeFalse
+        foreach ($f in 'rapport.html', 'rapport-om.html') {
+            $h = Get-PageText $f
+            $h | Should -Not -Match 'Follow-up|Uppföljning|1 of 1 subscriptions failed'
+            $h | Should -Match '<td>azqr</td>'
+        }
+    }
+}
+

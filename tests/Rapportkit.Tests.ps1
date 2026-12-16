@@ -12,7 +12,7 @@ BeforeAll {
     $wanted = 'Fail', 'Get-ErrorText', 'Get-SignInHelp', 'Test-ActionAllowed', 'Format-Wrap', 'Format-Duration',
               'Import-CsvChecked', 'Get-OutputRootWarnings', 'Assert-FileHash', 'Get-RoleInstructions', 'Test-Zip', 'Get-SourceStates',
               'Get-GraphThrottleGiveUps', 'Get-ZipFiles', 'New-ResultZip', 'ConvertTo-InvariantText', 'Get-VersionRange', 'Get-InclusiveMaxVersion', 'ConvertTo-PlainVersion',
-              'ConvertFrom-UrlName', 'Write-RunSummary'
+              'ConvertFrom-UrlName', 'Write-RunSummary', 'Invoke-ArmRest'
     $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)
     foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 
@@ -197,7 +197,7 @@ Describe 'Test-Zip' {
 }
 
 Describe 'Get-SourceStates (run-summary.json)' {
-    BeforeEach { $script:PortalSources = $null }
+    BeforeEach { $script:PortalSources = $null; $script:FollowUpSources = $null }
     It 'splits the step Defender and cost into sources when step 9 ran' {
         $script:Status = [ordered]@{ azqr = @{ State = 'OK'; Note = '' }; 'Defender and cost' = @{ State = 'Partial'; Note = 'x' } }
         $script:PortalSources = [ordered]@{ plans = @{ state = 'OK'; note = '' }; recommendations = @{ state = 'Partial'; note = 'list is short' }; cost = @{ state = 'OK'; note = '' } }
@@ -212,6 +212,17 @@ Describe 'Get-SourceStates (run-summary.json)' {
         $r = Get-SourceStates
         foreach ($k in 'plans', 'secureScore', 'secureScoreControls', 'recommendations', 'cost') { $r[$k].state | Should -Be 'Skipped' }
         $r.Contains('azqr') | Should -BeFalse
+    }
+    It 'adds the follow-up sources, or the state of the step for each of them when it did not get that far' {
+        $script:Status = [ordered]@{ 'Follow-up' = @{ State = 'Partial'; Note = 'x' } }
+        $script:FollowUpSources = [ordered]@{ alerts = @{ state = 'OK'; note = '' }; changes = @{ state = 'Partial'; note = 'cut' } }
+        $r = Get-SourceStates
+        $r['changes'].state | Should -Be 'Partial'
+        $r.Contains('Follow-up') | Should -BeFalse
+        $script:FollowUpSources = $null
+        $script:Status = [ordered]@{ 'Follow-up' = @{ State = 'Skipped'; Note = '-SkipFollowUp' } }
+        $r = Get-SourceStates
+        foreach ($k in 'customerSubscriptions', 'alerts', 'privilegedRoles', 'pimActivations', 'changes', 'backup', 'policyCompliance') { $r[$k].state | Should -Be 'Skipped' }
     }
 }
 
@@ -397,6 +408,16 @@ Describe 'Paging through Azure REST (Defender recommendations)' {
         ConvertFrom-UrlName '%2524expand' | Should -Be '$expand'
         ConvertFrom-UrlName 'api-version' | Should -Be 'api-version'
         ConvertFrom-UrlName 'NextLink' | Should -Be 'NextLink'
+    }
+    It 'turns the + in the $filter of an activity log nextLink back into spaces, but leaves a + in $skipToken alone' {
+        function az { $script:AzArgs = @($args); $global:LASTEXITCODE = 0; '{ "value": [] }' }
+        try {
+            [void](Invoke-ArmRest 'GET' "https://management.azure.com/subscriptions/x/providers/Microsoft.Insights/eventtypes/management/values?api-version=2015-04-01&%24filter=eventTimestamp+ge+%272026-11-01T00%3A00%3A00Z%27+and+eventTimestamp+le+%272026-12-16T08%3A57%3A02Z%27&%24select=eventTimestamp%2Cstatus&`$skipToken=ab+cd%3D")
+        }
+        finally { Remove-Item function:az }
+        $script:AzArgs | Should -Contain "`$filter=eventTimestamp ge '2026-11-01T00:00:00Z' and eventTimestamp le '2026-12-16T08:57:02Z'"
+        $script:AzArgs | Should -Contain '$select=eventTimestamp,status'
+        $script:AzArgs | Should -Contain '$skipToken=ab+cd='
     }
     It 'keeps the pages already read when a later page fails, and reports the list as incomplete' {
         $src = Get-Content $script:ScriptPath -Raw
@@ -613,5 +634,33 @@ Describe 'Branding: a folder, no switch' {
     It 'Run-Rapportkit.ps1 has the parameter -ReportLanguage' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
         $ast.ParamBlock.Parameters.Name.VariablePath.UserPath | Should -Contain 'ReportLanguage'
+    }
+}
+
+Describe 'The follow-up in the script (1.7.0)' {
+    BeforeAll { $script:Text = Get-Content $script:ScriptPath -Raw }
+    It 'has the parameters -ConfigFile and -SkipFollowUp and is version 1.7.0' {
+        $script:Text | Should -Match '\[string\]\$ConfigFile'
+        $script:Text | Should -Match '\[switch\]\$SkipFollowUp'
+        $script:Text | Should -Match "\`$KitVersion = '1\.7\.0'"
+    }
+    It 'writes problems in the configuration to the console and the log, not to the report''s warnings' {
+        $script:Text | Should -Match 'foreach \(\$p in \$script:Config\.Problems\) \{ Write-Warn2 '
+    }
+    It 'reads the configuration in step 1, before the long run, and stops on a broken file' {
+        $i1 = $script:Text.IndexOf('Read-RapportkitConfig'); $i2 = $script:Text.IndexOf('Write-Step 2 ')
+        $i1 | Should -BeGreaterThan 0
+        $i1 | Should -BeLessThan $i2
+        $script:Text | Should -Match "Fail \`$_\.Exception\.Message 'Correct the file"
+    }
+    It 'collects the follow-up in step 9 and writes the run package after the run summary, but not in an anonymized run' {
+        $script:Text | Should -Match 'Save-FollowUpData \$Dirs\.followup'
+        $i1 = $script:Text.IndexOf('Write-RunSummary $ExitCode'); $i2 = $script:Text.IndexOf('New-RunPackage -RunDir $RunDir')
+        $i2 | Should -BeGreaterThan $i1
+        $script:Text | Should -Match 'if \(-not \$Anonymize\) \{\s+try \{\s+\. \(Join-Path \$ScriptRoot ''lib\\Package\.ps1''\)'
+    }
+    It 'keeps a real configuration out of git and ships the example in the bundle' {
+        (Get-Content (Join-Path $PSScriptRoot '..\.gitignore') -Raw) | Should -Match '(?m)^rapportkit\.config\.json$'
+        (Get-Content (Join-Path $PSScriptRoot '..\Build-Bundle.ps1') -Raw) | Should -Match "'rapportkit\.config\.example\.json'"
     }
 }

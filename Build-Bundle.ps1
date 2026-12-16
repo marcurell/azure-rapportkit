@@ -119,7 +119,7 @@ if (Test-Path $Out) { Remove-Item $Out -Force }
 $stage = Join-Path $env:TEMP 'rapportkit-stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage | Out-Null
-foreach ($file in 'Run-Rapportkit.ps1', 'LICENSE', 'THIRD-PARTY-NOTICES.md') { Copy-Item (Join-Path $PSScriptRoot $file) $stage }
+foreach ($file in 'Run-Rapportkit.ps1', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'rapportkit.config.example.json') { Copy-Item (Join-Path $PSScriptRoot $file) $stage }
 foreach ($dir in 'lib', 'lang', 'branding', 'branding-exempel') { Copy-Item (Join-Path $PSScriptRoot $dir) "$stage\$dir" -Recurse }
 foreach ($doc in 'README.md', 'README.sv.md') { Copy-Item (Join-Path $PSScriptRoot $doc) $stage }
 . (Join-Path $PSScriptRoot 'lib\Packaging.ps1')

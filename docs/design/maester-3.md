@@ -1,6 +1,6 @@
 # Maester 3: what changes for the kit (plan)
 
-Status: built in 1.6.0 (not released). Written 2026-12-04 from Maester's own "Upgrading from 2.x" guide, the result schema and
+Status: released in 1.6.0 (2026-12-07). Written 2026-12-04 from Maester's own "Upgrading from 2.x" guide, the result schema and
 the 3.0.0 release (2026-11-30), and checked against two real Maester 3.0.0 results: a run without any connection (915 tests,
 585 skipped, 330 not run) and a full kit run against a test tenant signed in to Microsoft Graph (921 tests: 39 passed,
 69 failed, 446 skipped, 37 errors, 330 not run).

@@ -24,7 +24,9 @@
     Step 7  azqr                    Recommendations per resource + Advisor + Defender
     Step 8  Maester                 Tests of Entra ID (optional)
     Step 9  Defender, cost   Defender plans, Secure Score, recommendations and cost (12 months), plus
-            and structure    management groups and networks (VNets, peerings): saved as CSV in portal\ and struktur\
+            and structure    management groups and networks (VNets, peerings): saved as CSV in portal\ and struktur\.
+                             Then the follow-up: customer subscriptions, alert rules, privileged roles, PIM activations,
+                             changes from the activity log, backup and policy compliance: saved as CSV in followup\
     Step 10 HTML report      Summary in <result folder>\rapport.html. The result files are checked
                              before they are read; deviations are shown as warnings in the report.
 
@@ -72,6 +74,11 @@
 .PARAMETER MaxPortalSubscriptions
   At most this many (active) subscriptions are queried for Defender and cost data (default 25). Cost Management
   limits calls hard, so hundreds of subscriptions take hours.
+.PARAMETER ConfigFile
+  Configuration file (JSON) for the follow-up: which subscriptions are the customer's, emergency (break-glass) accounts and
+  the pipeline's identities. Default: rapportkit.config.json next to the script, if it exists. See rapportkit.config.example.json.
+.PARAMETER SkipFollowUp
+  Skip the follow-up in step 9 (alert rules, privileged roles, PIM activations, changes, backup, policy compliance).
 .PARAMETER HidePersonalData
   Hide user data (names and e-mail addresses in role assignments) in Governance Visualizer's report. Does not apply to
   Maester's report, which can contain user names.
@@ -123,6 +130,8 @@ param(
     [switch]$ReportOnly,
     [switch]$SkipPortal,
     [int]$MaxPortalSubscriptions = 25,
+    [string]$ConfigFile,
+    [switch]$SkipFollowUp,
     [switch]$HidePersonalData,
     [switch]$KeepLogin,
     [switch]$NoZip,
@@ -160,7 +169,7 @@ $TotalSteps = 10
 # Governance Visualizer is fetched as a fixed version (the one that was tested). Changed on purpose, not by accident.
 $GvVersion = '6.7.2'
 $GvUrl = "https://github.com/Azure/Azure-Governance-Visualizer/archive/refs/tags/$GvVersion.zip"
-$KitVersion = '1.6.0'
+$KitVersion = '1.7.0'
 
 # Tested (pinned) tool versions, and checksums (SHA256) for the zip files that are fetched directly. Every run then uses
 # the same tools that were tested, and a changed file is detected. Tools installed via winget are checked by winget
@@ -497,7 +506,9 @@ function Invoke-ArmRest([string]$Method, [string]$Url, $Body) {
     # can carry a name encoded twice (%2524expand for $expand), which Azure then refuses as double encoding.
     $base, $qs = $Url -split '\?', 2
     $azArgs = @('rest', '--method', $Method, '--url', $base, '-o', 'json')
-    if ($qs) { $azArgs += '--url-parameters'; $azArgs += @($qs -split '&' | Where-Object { $_ } | ForEach-Object { $kv = $_ -split '=', 2; if ($kv.Count -eq 2) { '{0}={1}' -f (ConvertFrom-UrlName $kv[0]), [uri]::UnescapeDataString($kv[1]) } else { $_ } }) }
+    # The activity log's nextLink writes the spaces in $filter as + (form encoding), which UnescapeDataString leaves alone: it is
+    # turned back into spaces for $filter only, since other values (a $skipToken) can hold a real +.
+    if ($qs) { $azArgs += '--url-parameters'; $azArgs += @($qs -split '&' | Where-Object { $_ } | ForEach-Object { $kv = $_ -split '=', 2; if ($kv.Count -eq 2) { $n = ConvertFrom-UrlName $kv[0]; $v = if ($n -eq '$filter') { $kv[1].Replace('+', ' ') } else { $kv[1] }; '{0}={1}' -f $n, [uri]::UnescapeDataString($v) } else { $_ } }) }
     $tmp = $null
     if ($Body) {
         $tmp = Join-Path $env:TEMP ('azrest-' + [guid]::NewGuid().ToString('N') + '.json')
@@ -705,6 +716,11 @@ function Get-SourceStates {
     elseif ($Status.Contains('Defender and cost')) {
         foreach ($k in 'plans', 'secureScore', 'secureScoreControls', 'recommendations', 'cost') { $src[$k] = [ordered]@{ state = $Status['Defender and cost'].State; note = $Status['Defender and cost'].Note } }
     }
+    # The follow-up (1.7.0): one state per source, or the step's own state if it did not get that far.
+    if ($script:FollowUpSources) { foreach ($k in $script:FollowUpSources.Keys) { $src[$k] = $script:FollowUpSources[$k] } }
+    elseif ($Status.Contains('Follow-up')) {
+        foreach ($k in 'customerSubscriptions', 'alerts', 'privilegedRoles', 'pimActivations', 'changes', 'backup', 'policyCompliance') { $src[$k] = [ordered]@{ state = $Status['Follow-up'].State; note = $Status['Follow-up'].Note } }
+    }
     $src
 }
 
@@ -740,7 +756,7 @@ function Write-RunSummary([int]$Code) {
         exitCode        = $Code
         tenantId        = $TenantId
         period          = $Period
-        options         = [ordered]@{ hidePersonalData = [bool]$HidePersonalData; latestTools = [bool]$LatestTools; offline = [bool]$Offline; skipGovViz = [bool]$SkipGovViz; skipAzqr = [bool]$SkipAzqr; skipMaester = [bool]$SkipMaester; skipPortal = [bool]$SkipPortal; managementGroupId = $ManagementGroupId; maxPortalSubscriptions = $MaxPortalSubscriptions }
+        options         = [ordered]@{ hidePersonalData = [bool]$HidePersonalData; latestTools = [bool]$LatestTools; offline = [bool]$Offline; skipGovViz = [bool]$SkipGovViz; skipAzqr = [bool]$SkipAzqr; skipMaester = [bool]$SkipMaester; skipPortal = [bool]$SkipPortal; managementGroupId = $ManagementGroupId; maxPortalSubscriptions = $MaxPortalSubscriptions; skipFollowUp = [bool]$SkipFollowUp; configFile = [bool]($script:Config -and $script:Config.Source) }
         environment     = [ordered]@{ os = [Environment]::OSVersion.VersionString; powershell = $PSVersionTable.PSVersion.ToString(); computer = $env:COMPUTERNAME }
         tools           = [ordered]@{ governanceVisualizer = $GvVersion; azqrPinned = $Pins.Azqr; azAccounts = (Get-ModuleVersionText 'Az.Accounts'); maester = (Get-ModuleVersionText 'Maester') }
         sources         = Get-SourceStates
@@ -1143,7 +1159,7 @@ try {
     $GvDir = Join-Path $OutputRoot "Azure-Governance-Visualizer-$GvVersion"
     $Dirs = @{}
     try {
-        foreach ($n in 'azgovviz', 'azqr', 'maester', 'portal', 'struktur') {
+        foreach ($n in 'azgovviz', 'azqr', 'maester', 'portal', 'struktur', 'followup') {
             $Dirs[$n] = Join-Path $RunDir $n
             New-Item -ItemType Directory -Force $Dirs[$n] | Out-Null
         }
@@ -1163,6 +1179,20 @@ try {
         if ($WorkDirIsTemp) { Write-Action "Working files with real names, deleted when the run is done: $RunDir" }
     }
     else { Write-Ok "Result folder: $RunDir" }
+
+    # Configuration for the follow-up (lib\FollowUp.ps1): read now, so that a broken file is found before the long run.
+    . (Join-Path $ScriptRoot 'lib\FollowUp.ps1')
+    $cfgPath = if ($ConfigFile) { $ConfigFile } else { Join-Path $ScriptRoot 'rapportkit.config.json' }
+    if ($ConfigFile -and -not (Test-Path -LiteralPath $cfgPath)) { Fail "The configuration file $cfgPath does not exist." 'Check the path given with -ConfigFile, or leave the parameter out.' }
+    try { $script:Config = Read-RapportkitConfig $(if (Test-Path -LiteralPath $cfgPath) { (Resolve-Path -LiteralPath $cfgPath).Path } else { '' }) }
+    catch { Fail $_.Exception.Message 'Correct the file (see rapportkit.config.example.json) or move it away, and run again.' }
+    # Console and log only: the configuration is for the follow-up, which is not part of the report.
+    foreach ($p in $script:Config.Problems) { Write-Warn2 "Configuration file: $p" }
+    if ($script:Config.Source) {
+        $rule = if (Test-CustomerRule $script:Config) { 'customer subscriptions are marked' } else { 'no customer rule' }
+        Write-Ok ("Configuration: {0} ({1}, {2} break-glass account(s), {3} pipeline identity(ies))" -f $script:Config.Source, $rule, @($script:Config.BreakGlassAccounts).Count, @($script:Config.PipelineIdentities).Count)
+    }
+    elseif (-not $SkipFollowUp -and -not $ReportOnly) { Write-Action 'No configuration file (rapportkit.config.json): the follow-up covers every subscription and marks none as a customer subscription.' }
 
     # Password for the zip file: asked for right away, before the long run, so that a mistyped or too short password is not
     # discovered only afterwards. The question comes before the console log starts. The password is never saved in any file or log.
@@ -1696,7 +1726,7 @@ try {
         # Secure Score, Defender recommendations and cost for 12 months. Everything is read-only and goes via
         # Azure Resource Manager (az rest), so no extensions are needed. Every source is caught on its own.
         # ===================================================================
-        Write-Step 9 'Defender, cost and structure' 'Fetches Defender plans, Secure Score, Defender recommendations, cost for 12 months and management groups and networks (VNets and peerings) directly from Azure (read-only) and saves them as CSV in portal\ and struktur\. 1-5 min.'
+        Write-Step 9 'Defender, cost and structure' 'Fetches Defender plans, Secure Score, Defender recommendations, cost for 12 months and management groups and networks (VNets and peerings) directly from Azure (read-only) and saves them as CSV in portal\ and struktur\. Then the follow-up (alert rules, privileged roles, PIM activations, changes, backup, policy compliance) in followup\. 2-10 min.'
         if ($SkipPortal) { Write-Action 'Skipped'; Set-SkippedUnlessFailed 'Defender and cost'; Set-SkippedUnlessFailed 'Structure' }
         else {
             $portalErrors = [System.Collections.Generic.List[string]]::new()
@@ -1843,6 +1873,26 @@ try {
             }
             catch { Write-Warn2 $_.Exception.Message; Set-Status 'Structure' 'Failed' $_.Exception.Message }
         }
+
+        # Follow-up (lib\FollowUp.ps1): customer subscriptions, alert rules, privileged roles, PIM activations, changes from the
+        # activity log, backup and policy compliance. Read-only, Reader is enough. Every source is caught on its own.
+        if ($SkipFollowUp) { Set-SkippedUnlessFailed 'Follow-up' '-SkipFollowUp' }
+        else {
+            Write-Action 'Fetching the follow-up: alert rules, privileged roles, PIM activations, changes, backup and policy compliance'
+            try {
+                . (Join-Path $ScriptRoot 'lib\Structure.ps1')     # Invoke-ResourceGraph
+                if ($null -eq $allSubs) { $allSubs = @(az account list -o json 2>$null | ConvertFrom-Json | Where-Object { $_.state -eq 'Enabled' } | Sort-Object name) }
+                $rootMg = if ($ManagementGroupId) { $ManagementGroupId } else { $TenantId }
+                $fu = Save-FollowUpData $Dirs.followup $allSubs $rootMg $script:Config
+                $script:FollowUpSources = $fu.Sources
+                foreach ($e in $fu.Errors) { Write-Warn2 $e }
+                $states = @($fu.Sources.Values | ForEach-Object { $_.state })
+                $st = if (-not ($states | Where-Object { $_ -ne 'OK' })) { 'OK' } elseif (-not ($states | Where-Object { $_ -ne 'Failed' })) { 'Failed' } else { 'Partial' }
+                $notes = @($fu.Sources.GetEnumerator() | Where-Object { $_.Value.note } | ForEach-Object { "$($_.Key): $($_.Value.note)" })
+                Set-Status 'Follow-up' $st $(if ($st -eq 'OK') { $fu.Summary } else { $notes -join ' | ' })
+            }
+            catch { Write-Warn2 $_.Exception.Message; Set-Status 'Follow-up' 'Failed' $_.Exception.Message }
+        }
     }
 
     # =======================================================================
@@ -1874,6 +1924,16 @@ try {
     $anyFail = @($Status.Values | Where-Object { $_.State -eq 'Failed' }).Count -gt 0
     if ($anyFail) { $ExitCode = 2 }
     Write-RunSummary $ExitCode
+    # Run package (manifest.json + data\*.jsonl, lib\Package.ps1): the input for comparing runs. Written into the result folder so
+    # that it goes into the zip. Not in an anonymized run: the package holds real names and IDs.
+    if (-not $Anonymize) {
+        try {
+            . (Join-Path $ScriptRoot 'lib\Package.ps1')
+            $pkg = New-RunPackage -RunDir $RunDir -TenantId $TenantId -KitVersion $KitVersion
+            Write-Ok ('Run package: {0} ({1} findings, {2} metrics)' -f $pkg.OutDir, [int]$pkg.Counts.findings, [int]$pkg.Counts.metrics)
+        }
+        catch { Add-Warning "The run package could not be written: $($_.Exception.Message)" }
+    }
 
     # Zip of the result folder for delivery, with SHA256 so that the recipient can check that the file arrived unchanged.
     # Only the newest run of the tools goes into the zip, and not the console log or Maester's test suite (see Get-ZipFiles).

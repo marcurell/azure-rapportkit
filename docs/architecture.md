@@ -1,14 +1,17 @@
 # Azure Rapportkit: high-level design
 
-Status: describes version 1.6.0 (2026-12). Update it when a change moves a boundary in this document: a new step, a new
+Status: describes version 1.7.0 (2026-12). Update it when a change moves a boundary in this document: a new step, a new
 data source, a new output file, a new trust decision. Details belong in the code comments and in `docs/design/`.
 
 ## 1. Purpose and scope
 
 Azure Rapportkit gives a picture of an Azure tenant's governance, security, resources and cost in one run, without
 anything being installed in the tenant. One PowerShell script fetches three open analysis tools, runs them read-only
-against the tenant, reads Defender for Cloud, cost and network structure directly from Azure Resource Manager, and
-writes a multi-page HTML report in one common style. The result can be packed in an encrypted file and handed over.
+against the tenant, reads Defender for Cloud, cost and network structure directly from Azure Resource Manager, collects
+data for a monthly follow-up (alert rules, privileged roles, PIM, changes, backup, policy compliance), and writes a
+multi-page HTML report in one common style plus a run package. The follow-up data is not part of the report: it goes into
+the run package, for a separate follow-up report that is not part of the kit. The result can be packed in an encrypted
+file and handed over.
 
 Out of scope: changing anything in Azure or Entra ID, continuous monitoring, hosting. The kit is a point-in-time scan
 that runs on one Windows computer.
@@ -53,6 +56,7 @@ flowchart TB
         rep[Report.ps1<br/>report site]
         sp[StructurePage.ps1]
         st[Structure.ps1]
+        fu[FollowUp.ps1]
         an[Anonymize.ps1]
         la[Lang.ps1]
         cr[Crypto.ps1]
@@ -62,8 +66,10 @@ flowchart TB
     subgraph data[Configuration]
         lang[lang\*.psd1]
         brand[branding\theme.json + logo]
+        cfg[rapportkit.config.json]
     end
-    run --> st & rep & cr
+    run --> st & fu & rep & cr & pk
+    fu --> st
     rep --> sp & an & la
     la --> lang
     rep --> brand
@@ -71,6 +77,7 @@ flowchart TB
     exp --> pk
     bun --> pg
     bun -. reads pins from .-> run
+    fu --> cfg
 ```
 
 | Part | Responsibility |
@@ -78,11 +85,12 @@ flowchart TB
 | `Run-Rapportkit.ps1` | Everything that runs at the customer: bootstrap to PowerShell 7.4, pre-flight, sign-in, role check, installing the tools, running them, collecting Defender, cost and structure, building the report, zipping and encrypting, signing out. Holds the pinned versions and checksums (`$Pins`), which the other scripts read. |
 | `lib/Report.ps1` | Builds the report site from the files in the result folder. Entry point `Write-ReportSite`. One builder function per page; a page that fails is replaced by a notice, and the other pages are still written. |
 | `lib/StructurePage.ps1` | The Structure page: management group tree, VNets and peerings as a diagram and tables, automatic observations (isolated networks, broken peerings, overlapping address spaces). |
-| `lib/Structure.ps1` | Collects the structure (management groups, VNets, peerings, network nodes, resources per subscription) to CSV in step 9. |
+| `lib/Structure.ps1` | Collects the structure (management groups, VNets, peerings, network nodes, resources per subscription) to CSV in step 9. Also holds `Invoke-ResourceGraph`. |
+| `lib/FollowUp.ps1` | Data for a monthly follow-up report (not part of this report) in step 9: reads the configuration file (`Read-RapportkitConfig`, in step 1), marks customer subscriptions, and collects alert rules, privileged role assignments (PIM schedule instances), PIM activations, changes from the activity log, backup and policy compliance to CSV in `followup\`. The functions that turn API responses into rows take plain objects and are tested without Azure. |
 | `lib/Anonymize.ps1` | Replaces names, e-mail addresses, GUIDs and IP addresses with aliases in the finished page text, for `-Anonymize`. |
 | `lib/Lang.ps1` + `lang/` | Report text per language (`en` is the base, `sv` on top). `T 'key' args` returns a text. The console is always in English. |
 | `lib/Crypto.ps1` | The `.rkenc` format: PBKDF2-HMAC-SHA256, AES-256-CBC, HMAC-SHA256 (encrypt-then-MAC), streamed in 1 MB blocks. |
-| `lib/Package.ps1` | Turns a result folder into a *run package* (`manifest.json` + `data/*.jsonl`): the data contract for 2.0 (section 10). |
+| `lib/Package.ps1` | Turns a result folder into a *run package* (`manifest.json` + `data/*.jsonl`): the data contract for 2.0 (section 10). Called at the end of every run that is not anonymized, and by `Export-RunPackage.ps1` for older runs. |
 | `lib/Packaging.ps1` | Small helpers for whoever packs the kit (report language in `theme.json`). |
 | `Unprotect-Rapportkit.ps1` | Checks the `.sha256`, decrypts and unpacks. Uses `tar.exe` in Windows PowerShell 5.1 when the paths are longer than 260 characters. |
 | `Build-Bundle.ps1` | Downloads all tools in the pinned versions to `tools\` and zips the kit for a computer without internet access. |
@@ -96,16 +104,16 @@ flowchart TB
     boot -- no --> inst[Install or update PowerShell 7 with winget,<br/>restart with the same parameters]
     inst --> s1
     boot -- yes --> s1
-    s1[1 Preparation<br/>tenant, result folder, log, zip password] --> s2[2 Pre-flight<br/>tools, network, disk, language mode]
+    s1[1 Preparation<br/>tenant, result folder, configuration file, log, zip password] --> s2[2 Pre-flight<br/>tools, network, disk, language mode]
     s2 --> s3[3 Azure CLI, sign-in, role check]
     s3 --> s4[4 Dependencies<br/>azqr, Governance Visualizer, modules]
     s4 --> s5[5 Az PowerShell and Graph sign-in,<br/>management group check]
     s5 --> s6[6 Governance Visualizer]
     s6 --> s7[7 azqr]
     s7 --> s8[8 Maester 3]
-    s8 --> s9[9 Defender, cost, structure]
+    s8 --> s9[9 Defender, cost, structure,<br/>follow-up]
     s9 --> s10[10 Report site]
-    s10 --> fin[Finish: run-summary.json, zip, encrypt + verify,<br/>.sha256, sign-out, cleanup, summary box]
+    s10 --> fin[Finish: run-summary.json, run package, zip, encrypt + verify,<br/>.sha256, sign-out, cleanup, summary box]
 ```
 
 - **`-ReportOnly`** jumps from step 1 to step 10 and rebuilds the report from an earlier run. It keeps the earlier run's
@@ -130,6 +138,9 @@ Everything a run produces ends up in `<OutputRoot>\<Period>\` (default period: t
     maester\                    Maester's result JSON and its own report
     portal\                     Defender plans, Secure Score (+ per control), recommendations, cost: CSV
     struktur\                   management groups, VNets, peerings, network nodes: CSV
+    followup\                   customer subscriptions, alerts, privileged roles, PIM activations, changes,
+                                backup, policy compliance: CSV, plus followup.json (period, config, state per source)
+    package\                    the run package: manifest.json + data\*.jsonl (not in an anonymized run)
     rapportkit.log              clean log (timestamp, level, text)
     rapportkit-console.log      the whole console output, including the tools' text (not zipped)
     run-summary.json            versions, steps, state per source, warnings, exit code
@@ -173,9 +184,9 @@ flowchart LR
 
 | Level | Mechanism |
 |---|---|
-| Source | `Set-Status` per tool: `OK`, `Partial`, `Failed`, `Skipped`. Step 9 also reports each portal source on its own (`plans`, `secureScore`, `secureScoreControls`, `recommendations`, `cost`). For example, recommendations are `Partial` when a later page could not be read, or when the Secure Score controls report more unhealthy resources than the list holds. |
+| Source | `Set-Status` per tool: `OK`, `Partial`, `Failed`, `Skipped`. Step 9 also reports each portal source on its own (`plans`, `secureScore`, `secureScoreControls`, `recommendations`, `cost`) and each follow-up source (`customerSubscriptions`, `alerts`, `privilegedRoles`, `pimActivations`, `changes`, `backup`, `policyCompliance`). For example, recommendations are `Partial` when a later page could not be read, or when the Secure Score controls report more unhealthy resources than the list holds. |
 | Run | Exit code `0` (everything ran or was skipped on purpose), `2` (a tool failed, but a report exists), `1` (aborted). |
-| Report | Status table at the top of the overview; warnings on *About the run*; "no data" boxes that say why. |
+| Report | Status table at the top of the overview; warnings on *About the run*; "no data" boxes that say why. The follow-up step is left out: its data is not part of the report. |
 | Machine-readable | `run-summary.json`: `sources`, `results`, `steps`, `warnings`, `exitCode`, tool versions. Read by `lib/Package.ps1`. |
 | Console | Every action writes one line on screen and one in `rapportkit.log`. A run that cannot continue writes what went wrong, what to do, and the exact command to run again (without the password). |
 
@@ -189,7 +200,8 @@ flowchart LR
 | Telemetry | Governance Visualizer runs with `-StatsOptOut`, Maester with `-DisableTelemetry`. The report pages make no external calls. |
 | Data at rest | The result is confidential. The zip is encrypted by default (`.rkenc`, password of at least 12 characters, entered at the start). It is decrypted again right after encryption to prove it can be opened. The password is never written to the command line, the log or the "run again" command. |
 | Data in transit to the recipient | The package and the password go through different channels. The `.sha256` lets the recipient check the file arrived unchanged. |
-| Sharing | `-Anonymize` gives a report without names, addresses or IDs, safe for demos. `-HidePersonalData` hides user data in Governance Visualizer's own report. |
+| Configuration | `rapportkit.config.json` names emergency accounts and pipeline identities of a real environment, so it is in `.gitignore`; the repository holds only `rapportkit.config.example.json`. `followup.json` records the rules used and only the number of accounts. |
+| Sharing | `-Anonymize` gives a report without names, addresses or IDs, safe for demos. No run package is written in an anonymized run. `-HidePersonalData` hides user data in Governance Visualizer's own report. |
 | Corporate environments | The proxy gets the Windows credentials (HTTP 407). Constrained Language Mode is detected in pre-flight. Administrator rights are not needed except for the Azure CLI MSI fallback. |
 
 The `.rkenc` format is the kit's own and has not been reviewed by a third party. It only uses standard .NET primitives;
@@ -213,9 +225,10 @@ flowchart LR
 
 ## 10. Toward 2.0: the run package
 
-`Export-RunPackage.ps1` and `lib/Package.ps1` already turn any 1.x result folder into a run package: `manifest.json`
-plus JSON Lines files (`findings`, `rules`, `scopes`, `networks`, `peerings`, `resources`, `defender-plans`,
-`metrics`) with English field names and invariant numbers. The goal is to split the kit into a
+Every run (from 1.7.0) writes a run package into `package\`, and `Export-RunPackage.ps1` does the same for any older
+1.x result folder: `manifest.json` plus JSON Lines files (`findings`, `rules`, `scopes` with the customer marking,
+`assignments`, `networks`, `peerings`, `resources`, `defender-plans`, `metrics` with the follow-up per subscription)
+with English field names and invariant numbers. The goal is to split the kit into a
 **collector** and a **report engine** that only meet in that package, so that runs can be compared over time (deltas,
 trends). The contract is described in `docs/design/2.0-data-contract.md`. The report engine is meant to run in the
 customer's own tenant: the plan for a first beta on Azure App Service Builder is `docs/design/2.0-builder-beta.md`.

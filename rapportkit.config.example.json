@@ -1,0 +1,15 @@
+{
+  "_comment": "Copy to rapportkit.config.json next to Run-Rapportkit.ps1 (or pass -ConfigFile) and fill in. Every key is optional. Keys starting with _ are comments.",
+  "_customerSubscriptions": "How customer subscriptions are recognised: under one of these management groups (ID or display name), with this tag (value \"*\" = any value; the value is shown as the customer's name), or by subscription ID. A subscription that matches any of them is a customer subscription.",
+  "customerSubscriptions": {
+    "managementGroups": ["mg-customers"],
+    "tag": { "name": "customer", "value": "*" },
+    "subscriptionIds": []
+  },
+  "_breakGlassAccounts": "Emergency accounts (object ID, sign-in name or display name): their privileged role assignments are listed but not counted.",
+  "breakGlassAccounts": ["breakglass1@contoso.onmicrosoft.com"],
+  "_pipelineIdentities": "The pipeline's identities (object ID, application ID or sign-in name): their changes in the activity log do not count as manual.",
+  "pipelineIdentities": ["00000000-0000-0000-0000-000000000000"],
+  "_lookbackDays": "Days back for changes, PIM activations and backup jobs. Leave out to use the first day of the previous month. At most 89.",
+  "lookbackDays": null
+}
