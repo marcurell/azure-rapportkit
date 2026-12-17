@@ -660,7 +660,7 @@ Describe 'The follow-up in the script (1.7.0)' {
         $script:Text | Should -Match 'if \(-not \$Anonymize\) \{\s+try \{\s+\. \(Join-Path \$ScriptRoot ''lib\\Package\.ps1''\)'
     }
     It 'keeps a real configuration out of git and ships the example in the bundle' {
-        (Get-Content (Join-Path $PSScriptRoot '..\.gitignore') -Raw) | Should -Match '(?m)^rapportkit\.config\.json$'
+        (Get-Content (Join-Path $PSScriptRoot '..\.gitignore') -Raw) | Should -Match '(?m)^rapportkit\.config\.json\r?$'
         (Get-Content (Join-Path $PSScriptRoot '..\Build-Bundle.ps1') -Raw) | Should -Match "'rapportkit\.config\.example\.json'"
     }
 }
