@@ -642,7 +642,7 @@ Describe 'The follow-up in the script (1.7.0)' {
     It 'has the parameters -ConfigFile and -SkipFollowUp and is version 1.7.0' {
         $script:Text | Should -Match '\[string\]\$ConfigFile'
         $script:Text | Should -Match '\[switch\]\$SkipFollowUp'
-        $script:Text | Should -Match "\`$KitVersion = '1\.7\.0'"
+        $script:Text | Should -Match "\`$KitVersion = '1\.7\.[01]'"
     }
     It 'writes problems in the configuration to the console and the log, not to the report''s warnings' {
         $script:Text | Should -Match 'foreach \(\$p in \$script:Config\.Problems\) \{ Write-Warn2 '
@@ -664,3 +664,13 @@ Describe 'The follow-up in the script (1.7.0)' {
         (Get-Content (Join-Path $PSScriptRoot '..\Build-Bundle.ps1') -Raw) | Should -Match "'rapportkit\.config\.example\.json'"
     }
 }
+
+Describe 'Governance Visualizer without obsolete -NoTypeInformation warnings (1.7.1)' {
+    It 'removes the switch from the fetched copy, once, and leaves the rest of the call' {
+        $src = Get-Content $script:ScriptPath -Raw
+        $src | Should -Match "if \(\`$src -notmatch 'RAPPORTKIT-NOTYPEINFO'\)"
+        $line = 'Export-Csv -Path "$($outputPath)x.csv" -Delimiter "$csvDelimiter" -NoTypeInformation'
+        [regex]::Replace($line, '(?i)[ \t]+-NoTypeInformation\b', '') | Should -Be 'Export-Csv -Path "$($outputPath)x.csv" -Delimiter "$csvDelimiter"'
+    }
+}
+

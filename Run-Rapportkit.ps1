@@ -169,7 +169,7 @@ $TotalSteps = 10
 # Governance Visualizer is fetched as a fixed version (the one that was tested). Changed on purpose, not by accident.
 $GvVersion = '6.7.2'
 $GvUrl = "https://github.com/Azure/Azure-Governance-Visualizer/archive/refs/tags/$GvVersion.zip"
-$KitVersion = '1.7.0'
+$KitVersion = '1.7.1'
 
 # Tested (pinned) tool versions, and checksums (SHA256) for the zip files that are fetched directly. Every run then uses
 # the same tools that were tested, and a changed file is detected. Tools installed via winget are checked by winget
@@ -1577,6 +1577,14 @@ try {
                     $noClassic = [regex]::Replace($src3, '(?s)(function dataCollectionClassicAdministratorsSub \{.*?)\$AzApiCallResult = AzAPICall @azAPICallPayload', "`$1`$AzApiCallResult = 'ClassicAdministratorListFailed' # RAPPORTKIT-NOCLASSIC (the API is retired)")
                     if ($noClassic -eq $src3) { Add-Warning 'Could not skip classic administrators in Governance Visualizer (may stop on older subscription types).' }
                     else { Set-Content $gvScript $noClassic -Encoding utf8 }
+                }
+                # The tool passes the switch -NoTypeInformation to its CSV export (42 places). The switch does nothing in
+                # PowerShell 7, where the tool runs, and newer versions print a warning for every call ("Parameter
+                # 'NoTypeInformation' is obsolete"), so it is removed from the fetched copy. The files are the same.
+                if ($src -notmatch 'RAPPORTKIT-NOTYPEINFO') {
+                    $src4 = Get-Content $gvScript -Raw
+                    $noTypeInfo = [regex]::Replace($src4, '(?i)[ \t]+-NoTypeInformation\b', '')
+                    if ($noTypeInfo -ne $src4) { Set-Content $gvScript ("# RAPPORTKIT-NOTYPEINFO (-NoTypeInformation removed by rapportkit)`n" + $noTypeInfo) -Encoding utf8 }
                 }
                 $mg = if ($ManagementGroupId) { $ManagementGroupId } else { $TenantId }
                 Write-Action "Running AzGovVizParallel.ps1 against the management group '$mg'"

@@ -1,6 +1,6 @@
 # Azure Rapportkit: high-level design
 
-Status: describes version 1.7.0 (2026-12). Update it when a change moves a boundary in this document: a new step, a new
+Status: describes version 1.7.1 (2026-12). Update it when a change moves a boundary in this document: a new step, a new
 data source, a new output file, a new trust decision. Details belong in the code comments and in `docs/design/`.
 
 ## 1. Purpose and scope
